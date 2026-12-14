@@ -33,6 +33,7 @@ MAX_IMAGE_BYTES = 24 * 1024 * 1024
 MAX_XML_BYTES = 2 * 1024 * 1024
 THUMB_SIZE = (420, 600)
 CACHE_VERSION = "v1"
+_EXTRACT_SEM = threading.BoundedSemaphore(4)
 
 _EXT_TO_MIME = {
     ".jpg": "image/jpeg",
@@ -585,18 +586,24 @@ class CoverCache:
 
     def _extract_for_file(self, phys: Path) -> tuple[bytes, str] | None:
         ext = phys.suffix.lower()
-        raw: bytes | None = None
-        if ext in (".cbz", ".cbr"):
-            raw = _extract_comic_cover(phys)
-        elif ext == ".epub":
-            raw = _extract_epub_cover(phys)
-        elif ext == ".pdf":
-            raw = _extract_pdf_cover(phys)
-        elif ext in IMAGE_EXTS:
-            raw = _extract_standalone_image(phys)
-        if raw:
-            return _to_thumbnail(raw)
+        with _EXTRACT_SEM:
+            raw: bytes | None = None
+            if ext in (".cbz", ".cbr"):
+                raw = _extract_comic_cover(phys)
+            elif ext == ".epub":
+                raw = _extract_epub_cover(phys)
+            elif ext == ".pdf":
+                raw = _extract_pdf_cover(phys)
+            elif ext in IMAGE_EXTS:
+                raw = _extract_standalone_image(phys)
+            if raw:
+                return _to_thumbnail(raw)
         return None
+
+    @staticmethod
+    def _file_etag(path: Path, cache_id: str) -> str:
+        st_c = path.stat()
+        return f'"{cache_id}-{st_c.st_mtime_ns:x}-{st_c.st_size:x}"'
 
     def get_cover(self, rel_path: str) -> tuple[bytes, str, str]:
         """Return (body_bytes, content_type, etag) for a library file or folder."""
@@ -618,7 +625,7 @@ class CoverCache:
             cached = self.covers_dir / f"{cache_id}{ext}"
             if cached.is_file():
                 try:
-                    return cached.read_bytes(), mime, f'"{cache_id}"'
+                    return cached.read_bytes(), mime, self._file_etag(cached, cache_id)
                 except OSError:
                     break
 
@@ -634,6 +641,7 @@ class CoverCache:
             mime = "image/svg+xml"
 
         out_ext = _MIME_TO_EXT.get(mime, ".bin")
+        etag = f'W/"{hashlib.sha256(body).hexdigest()[:16]}"' if mime == "image/svg+xml" else f'"{cache_id}"'
         with self._lock:
             self.covers_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
             dest = (self.covers_dir / f"{cache_id}{out_ext}").resolve()
@@ -644,7 +652,8 @@ class CoverCache:
                         tmp_path = Path(tmp.name)
                     os.chmod(tmp_path, 0o640)
                     os.replace(tmp_path, dest)
+                    etag = self._file_etag(dest, cache_id)
                 except OSError:
                     pass
 
-        return body, mime, f'"{cache_id}"'
+        return body, mime, etag

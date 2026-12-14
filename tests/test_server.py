@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+import gzip
 import hashlib
 import http.client
 import io
@@ -794,6 +795,279 @@ class LibrarySyncServerTest(unittest.TestCase):
         self.assertEqual(st_old, 401)
         st_new, _, _ = self._req("GET", "/api/ui/overview", token=new_tok)
         self.assertEqual(st_new, 200)
+
+    def test_multi_device_crud_scoping_sidecars_move_and_cli(self) -> None:
+        # 1. List initial devices -> only default
+        st_list, _, list_raw = self._req("GET", "/api/ui/devices", token=self.token)
+        self.assertEqual(st_list, 200)
+        devs_data = json.loads(list_raw)
+        self.assertEqual(devs_data["default_device_id"], "default")
+        self.assertEqual(len(devs_data["devices"]), 1)
+        self.assertTrue(devs_data["devices"][0]["is_default"])
+
+        # Cannot delete default device
+        st_del_def, _, _ = self._req("DELETE", "/api/ui/devices?device=default", token=self.token)
+        self.assertEqual(st_del_def, 400)
+
+        # 2. Create family device ("Marco's Kobo") with custom quota
+        st_cr, _, cr_raw = self._req(
+            "POST",
+            "/api/ui/devices",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({
+                "name": "Marco's Kobo",
+                "preset": "kobo-libra-32",
+                "max_bytes": 64 * 1024 * 1024,
+                "reserve_bytes": 1024 * 1024,
+                "parallel_downloads": 2,
+            }).encode(),
+        )
+        self.assertEqual(st_cr, 200, cr_raw)
+        cr = json.loads(cr_raw)
+        dev_id = cr["device"]["id"]
+        dev_tok = cr["token"]
+        self.assertEqual(dev_id, "marco-s-kobo")
+        self.assertEqual(len(dev_tok), 64)
+        self.assertFalse(cr["device"]["is_default"])
+        self.assertTrue(cr["device"]["has_device_token"])
+
+        # Pairing for new device returns device_sync_only token & distinct library_id
+        st_pr, _, pr_raw = self._req("GET", f"/api/ui/pairing?device={dev_id}", token=self.token)
+        self.assertEqual(st_pr, 200)
+        pr = json.loads(pr_raw)
+        self.assertEqual(pr["scope"], "device_sync_only")
+        self.assertEqual(pr["client_config"]["token"], dev_tok)
+        self.assertEqual(pr["client_config"]["library_id"], f"{self.config['library_id']}:{dev_id}")
+        self.assertEqual(pr["client_config"]["parallel_downloads"], 2)
+
+        # Unknown device -> 404
+        st_unk, _, _ = self._req("GET", "/api/ui/overview?device=nonexistent", token=self.token)
+        self.assertEqual(st_unk, 404)
+
+        # 3. Independent selections & quotas per device
+        # Default has all 6 files; Marco starts empty, select Dune.epub (1374 bytes)
+        st_sel_d, _, _ = self._req(
+            "POST",
+            "/api/ui/select",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"device_id": dev_id, "selected_paths": ["Dune.epub"]}).encode(),
+        )
+        self.assertEqual(st_sel_d, 200)
+
+        # Quota guard on Marco's Kobo (usable 4500 bytes, adding all > 4500? Wait: total library is 3373 bytes; shrink Marco max_bytes to 1500)
+        self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"device_id": dev_id, "max_bytes": 64 * 1024 * 1024, "reserve_bytes": 64 * 1024 * 1024 - 1400}).encode(),
+        )
+        st_q, _, _ = self._req(
+            "POST",
+            "/api/ui/select",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"device_id": dev_id, "action": "add", "paths": ["Manga/Vol01.cbz"]}).encode(),
+        )
+        self.assertEqual(st_q, 409)
+
+        # Default device remains unaffected (still has all 6 files)
+        _, _, ov_def_raw = self._req("GET", "/api/ui/overview?device=default", token=self.token)
+        self.assertEqual(json.loads(ov_def_raw)["selected_files"], 6)
+
+        # 4. Device token auth: works on /v1/* scoped to Marco, forbidden (403) on /api/ui/*
+        for method, ui_path in (
+            ("GET", "/api/ui/overview"),
+            ("GET", "/api/ui/devices"),
+            ("GET", "/api/ui/browse"),
+            ("POST", "/api/ui/select"),
+            ("DELETE", f"/api/ui/devices?device={dev_id}"),
+        ):
+            st_403, _, raw_403 = self._req(method, ui_path, token=dev_tok)
+            self.assertEqual(st_403, 403, f"Expected 403 on {method} {ui_path}")
+            err_obj = json.loads(raw_403)
+            self.assertFalse(err_obj["ok"])
+            self.assertEqual(err_obj["error"], "Device sync token cannot access Web UI admin routes")
+
+        # Device token cannot access another device via /d/default/v1/manifest
+        st_cross, _, _ = self._req("GET", "/d/default/v1/manifest", token=dev_tok)
+        self.assertEqual(st_cross, 403)
+
+        # Device token gets Marco's manifest on /v1/manifest
+        st_m, _, m_raw = self._req("GET", "/v1/manifest", token=dev_tok)
+        self.assertEqual(st_m, 200)
+        m_dev = json.loads(m_raw)
+        self.assertEqual(m_dev["device_id"], dev_id)
+        self.assertEqual(m_dev["library_id"], f"{self.config['library_id']}:{dev_id}")
+        self.assertEqual(m_dev["total_files"], 1)
+        self.assertEqual(m_dev["files"][0]["path"], "Dune.epub")
+
+        # Device token can download Dune.epub, but NOT Manga/Vol01.cbz (not in Marco's selection)
+        dune_sha = m_dev["files"][0]["sha256"]
+        st_ok_f, _, _ = self._req("GET", f"/v1/files/{dune_sha}", token=dev_tok)
+        self.assertEqual(st_ok_f, 200)
+
+        _, _, m_def_raw = self._req("GET", "/v1/manifest", token=self.token)
+        vol1_sha = next(f["sha256"] for f in json.loads(m_def_raw)["files"] if f["path"] == "Manga/Vol01.cbz")
+        st_404_f, _, _ = self._req("GET", f"/v1/files/{vol1_sha}", token=dev_tok)
+        self.assertEqual(st_404_f, 404)
+
+        # 5. Sidecar isolation per device
+        dev_tar = make_sdr_tar(valid=True)
+        st_sc_up, _, _ = self._req(
+            "POST",
+            "/v1/sidecars",
+            token=dev_tok,
+            headers={"Content-Type": "application/x-tar"},
+            body=dev_tar,
+        )
+        self.assertEqual(st_sc_up, 200)
+        self.assertTrue((self.sidecars_dir / dev_id).is_dir())
+        _, _, sc_dev_list = self._req("GET", "/v1/sidecars", token=dev_tok)
+        self.assertEqual(len(json.loads(sc_dev_list)["sidecars"]), 1)
+        _, _, sc_def_list = self._req("GET", "/v1/sidecars", token=self.token)
+        self.assertEqual(len(json.loads(sc_def_list)["sidecars"]), 0)
+
+        # 6. Move item updates selected_paths across ALL devices + mirrors default to top-level
+        self._req(
+            "POST",
+            "/api/ui/select",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"device_id": "default", "selected_paths": ["Dune.epub"]}).encode(),
+        )
+        st_mv, _, mv_raw = self._req(
+            "POST",
+            "/api/ui/move",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"src": "Dune.epub", "dst_dir": "Manga"}).encode(),
+        )
+        self.assertEqual(st_mv, 200, mv_raw)
+        saved_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cfg["selected_paths"], ["Manga/Dune.epub"])
+        self.assertEqual(saved_cfg["devices"]["default"]["selected_paths"], ["Manga/Dune.epub"])
+        self.assertEqual(saved_cfg["devices"][dev_id]["selected_paths"], ["Manga/Dune.epub"])
+
+        # 7. Rotate device sync token invalidates old device token while master still works
+        st_rot, _, rot_raw = self._req(
+            "POST",
+            "/api/ui/devices/rotate-token",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"device_id": dev_id}).encode(),
+        )
+        self.assertEqual(st_rot, 200)
+        new_dev_tok = json.loads(rot_raw)["token"]
+        self.assertNotEqual(new_dev_tok, dev_tok)
+        self.assertEqual(self._req("GET", "/v1/manifest", token=dev_tok)[0], 401)
+        self.assertEqual(self._req("GET", "/v1/manifest", token=new_dev_tok)[0], 200)
+
+        # 8. CLI --device and devices subcommand
+        buf_devs = io.StringIO()
+        with redirect_stdout(buf_devs):
+            self.assertEqual(cli_main(["devices", "--config", str(self.config_path), "--json"]), 0)
+        cli_devs = json.loads(buf_devs.getvalue())
+        self.assertEqual(len(cli_devs["devices"]), 2)
+
+        buf_tok = io.StringIO()
+        with redirect_stdout(buf_tok):
+            self.assertEqual(cli_main(["token", "--config", str(self.config_path), "--device", dev_id, "--json"]), 0)
+        cli_tok = json.loads(buf_tok.getvalue())
+        self.assertEqual(cli_tok["token"], new_dev_tok)
+        self.assertEqual(cli_tok["scope"], "device_sync_only")
+
+        self.assertEqual(cli_main(["status", "--config", str(self.config_path), "--device", dev_id, "--json"]), 0)
+        self.assertEqual(cli_main(["list", "--config", str(self.config_path), "--device", dev_id, "--json"]), 0)
+        self.assertEqual(cli_main(["manifest", "--config", str(self.config_path), "--device", dev_id, "--no-limit"]), 0)
+        self.assertEqual(cli_main(["select", "--config", str(self.config_path), "--device", dev_id, "--clear"]), 0)
+
+        # 9. Delete non-default device via DELETE /api/ui/devices?device=<id>
+        st_del, _, del_raw = self._req("DELETE", f"/api/ui/devices?device={dev_id}", token=self.token)
+        self.assertEqual(st_del, 200, del_raw)
+        self.assertEqual(len(json.loads(del_raw)["devices"]), 1)
+        self.assertEqual(self._req("GET", "/v1/manifest", token=new_dev_tok)[0], 401)
+
+    def test_static_whitelist_gzip_and_etag_304(self) -> None:
+        # Static whitelist: 200 + ETag + gzip + 304
+        for fname, expected_ct in (
+            ("styles.css", "text/css"),
+            ("i18n.js", "application/javascript"),
+            ("reader.js", "application/javascript"),
+            ("app.js", "application/javascript"),
+        ):
+            st, hdrs, raw_gz = self._req(
+                "GET",
+                f"/static/{fname}",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            self.assertEqual(st, 200)
+            self.assertIn(expected_ct, hdrs["content-type"])
+            self.assertEqual(hdrs.get("content-encoding"), "gzip")
+            self.assertIn("etag", hdrs)
+            decompressed = gzip.decompress(raw_gz)
+            self.assertGreater(len(decompressed), 512)
+
+            st_304, _, body_304 = self._req(
+                "GET",
+                f"/static/{fname}",
+                headers={"If-None-Match": hdrs["etag"]},
+            )
+            self.assertEqual(st_304, 304)
+            self.assertEqual(body_304, b"")
+
+        # Traversal or non-whitelisted static files -> 404
+        for bad in ("index.html", "../server.py", "missing.js", "sub/app.js"):
+            st_404, _, _ = self._req("GET", f"/static/{bad}")
+            self.assertEqual(st_404, 404, f"Expected 404 for /static/{bad}")
+
+        # Gzip + ETag + 304 on /v1/manifest
+        st_m, hdrs_m, gz_m = self._req(
+            "GET",
+            "/v1/manifest",
+            token=self.token,
+            headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_m, 200)
+        self.assertEqual(hdrs_m.get("content-encoding"), "gzip")
+        self.assertIn("etag", hdrs_m)
+        manifest_obj = json.loads(gzip.decompress(gz_m))
+        self.assertEqual(hdrs_m["etag"], f'"{manifest_obj["snapshot_id"]}"')
+
+        st_m304, _, b_m304 = self._req(
+            "GET",
+            "/v1/manifest",
+            token=self.token,
+            headers={"If-None-Match": hdrs_m["etag"]},
+        )
+        self.assertEqual(st_m304, 304)
+        self.assertEqual(b_m304, b"")
+
+        # Gzip on /api/ui/browse
+        st_b, hdrs_b, gz_b = self._req(
+            "GET",
+            "/api/ui/browse",
+            token=self.token,
+            headers={"Accept-Encoding": "gzip"},
+        )
+        self.assertEqual(st_b, 200)
+        self.assertEqual(hdrs_b.get("content-encoding"), "gzip")
+        self.assertTrue(json.loads(gzip.decompress(gz_b))["ok"])
+
+        # ETag + 304 on /api/ui/cover
+        st_c, hdrs_c, _ = self._req("GET", "/api/ui/cover?path=Dune.epub", token=self.token)
+        self.assertEqual(st_c, 200)
+        self.assertIn("etag", hdrs_c)
+        self.assertEqual(hdrs_c.get("cache-control"), "private, max-age=86400")
+        st_c304, _, _ = self._req(
+            "GET",
+            "/api/ui/cover?path=Dune.epub",
+            token=self.token,
+            headers={"If-None-Match": hdrs_c["etag"]},
+        )
+        self.assertEqual(st_c304, 304)
 
 
 if __name__ == "__main__":

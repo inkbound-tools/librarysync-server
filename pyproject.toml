@@ -34,4 +34,4 @@ librarysync-server = "librarysync_server.__main__:main"
 include = ["librarysync_server*"]
 
 [tool.setuptools.package-data]
-librarysync_server = ["web_ui.html"]
+librarysync_server = ["frontend/*"]

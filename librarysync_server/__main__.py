@@ -11,10 +11,12 @@ import uuid
 
 from . import __version__
 from .server import (
+    DEFAULT_DEVICE_ID,
     DEFAULT_PORT,
     GiB,
     Library,
     QuotaExceededError,
+    UnknownDeviceError,
     atomic_json,
     build_pairing_code,
     normalize_bind,
@@ -94,6 +96,19 @@ def _apply_overrides(cfg: dict, args: argparse.Namespace, config_path: Path) -> 
     lib_name = getattr(args, "library_name", None) or _env("LIBRARYSYNC_LIBRARY_NAME")
     if lib_name:
         out["library_name"] = lib_name
+
+    # Propagate CLI/env device overrides to default device profile if already hydrated
+    def_id = str(out.get("default_device_id") or DEFAULT_DEVICE_ID)
+    if isinstance(out.get("devices"), dict) and isinstance(out["devices"].get(def_id), dict):
+        def_dev = dict(out["devices"][def_id])
+        if max_gb is not None:
+            def_dev["max_bytes"] = out["max_bytes"]
+        if reserve_gb is not None:
+            def_dev["reserve_bytes"] = out["reserve_bytes"]
+        if dev_name:
+            def_dev["name"] = dev_name
+        out["devices"] = dict(out["devices"])
+        out["devices"][def_id] = def_dev
 
     return normalize_server_config(out, config_path)
 
@@ -188,12 +203,15 @@ def _cmd_serve(args: argparse.Namespace, config_path: Path) -> int:
 def _cmd_status(args: argparse.Namespace, config_path: Path) -> int:
     cfg = _load_or_require_config(config_path, args)
     library = Library(cfg, config_path)
-    ov = library.overview()
+    try:
+        ov = library.overview(device_id=args.device)
+    except UnknownDeviceError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
         print(json.dumps(ov, ensure_ascii=False, indent=2))
         return 0
     tx = ov["transfer"]
-    print(f"=== {ov['library_name']} ({ov['device_name']}) ===")
+    print(f"=== {ov['library_name']} ({ov['device_name']} [{ov['device_id']}]) ===")
     print(f"  Library dir : {ov['library_dir']}")
     print(f"  Selected    : {ov['selected_files']}/{ov['total_library_files']} files · {_fmt_bytes(ov['selected_bytes'])} / {_fmt_bytes(ov['usable_bytes'])} usable (total {_fmt_bytes(ov['max_bytes'])})")
     print(f"  Transfer    : {tx['label']} ({tx['done_files']}/{tx['total_files']} files, {tx['pct']}%)")
@@ -206,12 +224,15 @@ def _cmd_status(args: argparse.Namespace, config_path: Path) -> int:
 def _cmd_list(args: argparse.Namespace, config_path: Path) -> int:
     cfg = _load_or_require_config(config_path, args)
     library = Library(cfg, config_path)
-    data = library.browse(args.path or "")
+    try:
+        data = library.browse(args.path or "", device_id=args.device)
+    except UnknownDeviceError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
     ov = data["overview"]
-    print(f"=== {ov['library_name']} ({data['path'] or '/'}) ===")
+    print(f"=== {ov['library_name']} [{ov['device_id']}] ({data['path'] or '/'}) ===")
     for it in data["items"]:
         mark = "✓" if it["sync_state"] == "selected" else ("◐" if it["sync_state"] == "partial" else " ")
         kind = "dir " if it["is_dir"] else it["ext"].ljust(4)
@@ -224,25 +245,25 @@ def _cmd_select(args: argparse.Namespace, config_path: Path) -> int:
     library = Library(cfg, config_path)
     try:
         if args.all:
-            res = library.update_selection(action="all", force=args.force)
+            res = library.update_selection(device_id=args.device, action="all", force=args.force)
         elif args.clear:
-            res = library.update_selection(action="clear", force=args.force)
+            res = library.update_selection(device_id=args.device, action="clear", force=args.force)
         elif args.json_paths is not None:
             parsed = json.loads(args.json_paths)
-            res = library.update_selection(selected_paths=parsed, force=args.force)
+            res = library.update_selection(device_id=args.device, selected_paths=parsed, force=args.force)
         elif args.add or args.remove:
             res = None
             if args.add:
-                res = library.update_selection(action="add", paths=args.add, force=args.force)
+                res = library.update_selection(device_id=args.device, action="add", paths=args.add, force=args.force)
             if args.remove:
-                res = library.update_selection(action="remove", paths=args.remove, force=args.force)
+                res = library.update_selection(device_id=args.device, action="remove", paths=args.remove, force=args.force)
         elif args.path:
-            res = library.update_selection(selected_paths=list(args.path), force=args.force)
+            res = library.update_selection(device_id=args.device, selected_paths=list(args.path), force=args.force)
         else:
             raise SystemExit("Specify --all, --clear, --path, --add, --remove, or --json-paths")
-    except (QuotaExceededError, ValueError, json.JSONDecodeError) as exc:
+    except (QuotaExceededError, UnknownDeviceError, ValueError, json.JSONDecodeError) as exc:
         raise SystemExit(str(exc)) from exc
-    print(f"Selection updated: {res['selected_files']} file(s), {_fmt_bytes(res['selected_bytes'])}")
+    print(f"Selection updated ({res['device_id']}): {res['selected_files']} file(s), {_fmt_bytes(res['selected_bytes'])}")
     if res.get("warning"):
         print(f"Warning: {res['warning']}")
     return 0
@@ -251,13 +272,17 @@ def _cmd_select(args: argparse.Namespace, config_path: Path) -> int:
 def _cmd_manifest(args: argparse.Namespace, config_path: Path) -> int:
     cfg = _load_or_require_config(config_path, args)
     library = Library(cfg, config_path)
-    snap = library.manifest(force=True, enforce_limit=not args.no_limit)
+    try:
+        snap = library.manifest(device_id=args.device, force=True, enforce_limit=not args.no_limit)
+    except UnknownDeviceError as exc:
+        raise SystemExit(str(exc)) from exc
     if args.output:
         atomic_json(Path(args.output).expanduser().resolve(), snap)
     if args.full:
         print(json.dumps(snap, ensure_ascii=False, indent=2))
     else:
         print(json.dumps({
+            "device_id": snap["device_id"],
             "files": snap["total_files"],
             "bytes": snap["total_bytes"],
             "max_bytes": snap["max_bytes"],
@@ -274,24 +299,52 @@ def _cmd_hash(args: argparse.Namespace, config_path: Path) -> int:
     return 0
 
 
+def _cmd_devices(args: argparse.Namespace, config_path: Path) -> int:
+    cfg = _load_or_require_config(config_path, args)
+    library = Library(cfg, config_path)
+    data = library.list_devices()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    print(f"=== Configured Devices (default: {data['default_device_id']}) ===")
+    for dev in data["devices"]:
+        star = "*" if dev["is_default"] else " "
+        tok_tag = "device-token" if dev["has_device_token"] else "master-token"
+        print(
+            f"  [{star}] {dev['id']:<18} {dev['name']:<22} "
+            f"{dev['selected_files']:>4} file(s)  {_fmt_bytes(dev['selected_bytes']):>10} / {_fmt_bytes(dev['usable_bytes']):<10}  ({tok_tag})"
+        )
+    return 0
+
+
 def _cmd_token(args: argparse.Namespace, config_path: Path) -> int:
     cfg = _load_or_require_config(config_path, args)
-    urls = resolve_urls(cfg)
-    pairing = build_pairing_code(urls, cfg["token"], parallel=cfg["parallel_downloads"])
+    library = Library(cfg, config_path)
+    try:
+        pair = library.pairing_info(device_id=args.device)
+    except UnknownDeviceError as exc:
+        raise SystemExit(str(exc)) from exc
+    urls = pair["urls"]
+    pairing = pair["pairing_code"]
+    tok = pair["client_config"]["token"]
     web_ui = f"{urls[0]}/"
     if args.uri:
         print(pairing)
         return 0
     if args.json:
         print(json.dumps({
+            "device_id": pair["device_id"],
+            "device_name": pair["device_name"],
+            "scope": pair["scope"],
             "web_ui": web_ui,
             "urls": urls,
-            "token": cfg["token"],
+            "token": tok,
             "pairing_code": pairing,
         }, ensure_ascii=False, indent=2))
         return 0
+    print(f"Device            : {pair['device_name']} ({pair['device_id']}, {pair['scope']})")
     print(f"Web UI            : {web_ui}")
-    print(f"Access token      : {cfg['token']}")
+    print(f"Access token      : {tok}")
     print(f"Quick setup code  : {pairing}")
     return 0
 
@@ -326,13 +379,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--write-client-json", help="Also write KOReader client.json to this path")
 
     p_status = sub.add_parser("status", parents=[common], help="Show library and sync status")
+    p_status.add_argument("--device", help="Target device ID (defaults to default_device_id)")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
 
     p_list = sub.add_parser("list", parents=[common], help="List library folder contents")
+    p_list.add_argument("--device", help="Target device ID (defaults to default_device_id)")
     p_list.add_argument("--path", default="", help="Relative subfolder path")
     p_list.add_argument("--json", action="store_true", help="Output JSON")
 
     p_select = sub.add_parser("select", parents=[common], help="Update synced paths selection")
+    p_select.add_argument("--device", help="Target device ID (defaults to default_device_id)")
     p_select.add_argument("--all", action="store_true", help="Select entire library")
     p_select.add_argument("--clear", action="store_true", help="Clear all selections")
     p_select.add_argument("--path", action="append", default=[], help="Replace selection with specific path(s)")
@@ -342,6 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_select.add_argument("--force", action="store_true", help="Allow exceeding usable capacity reserve")
 
     p_manifest = sub.add_parser("manifest", parents=[common], help="Build and inspect sync manifest")
+    p_manifest.add_argument("--device", help="Target device ID (defaults to default_device_id)")
     p_manifest.add_argument("--output", help="Write manifest JSON to file")
     p_manifest.add_argument("--full", action="store_true", help="Print full manifest JSON")
     p_manifest.add_argument("--no-limit", action="store_true", help="Ignore max_bytes limit")
@@ -349,7 +406,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hash = sub.add_parser("hash", parents=[common], help="Scan library and rebuild SHA-256 index")
     p_hash.add_argument("--force", action="store_true", help="Recompute hashes even if file stat is unchanged")
 
+    p_devices = sub.add_parser("devices", parents=[common], help="List configured family devices")
+    p_devices.add_argument("--json", action="store_true", help="Output JSON")
+
     p_token = sub.add_parser("token", parents=[common], help="Print Web UI URL, access token, and pairing URI")
+    p_token.add_argument("--device", help="Target device ID (defaults to default_device_id)")
     token_fmt = p_token.add_mutually_exclusive_group()
     token_fmt.add_argument("--uri", action="store_true", help="Print only the lsync:// pairing URI")
     token_fmt.add_argument("--json", action="store_true", help="Output JSON")
@@ -376,6 +437,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_manifest(args, config_path)
     if args.command == "hash":
         return _cmd_hash(args, config_path)
+    if args.command == "devices":
+        return _cmd_devices(args, config_path)
     if args.command == "token":
         return _cmd_token(args, config_path)
     return 1

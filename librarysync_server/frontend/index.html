@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LibrarySync</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2314b8a6'/%3E%3Cstop offset='100%25' stop-color='%233b82f6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='15' fill='%230b0f17'/%3E%3Cpath d='M14 21c6-3 13-3 18 1 5-4 12-4 18-1v22c-6-3-13-3-18 1-5-4-12-4-18-1V21z' fill='none' stroke='url(%23g)' stroke-width='3.5' stroke-linejoin='round'/%3E%3Cpath d='M32 22v22' stroke='url(%23g)' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M21 13a18 18 0 0 1 22 0' fill='none' stroke='%2314b8a6' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M40 9l4 4-5 1' fill='none' stroke='%233b82f6' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M43 51a18 18 0 0 1-22 0' fill='none' stroke='%233b82f6' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M24 55l-4-4 5-1' fill='none' stroke='%2314b8a6' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="wrap">
+  <!-- Login Gate -->
+  <div id="auth-view" class="card" style="max-width:480px;margin:56px auto">
+    <div class="row between" style="margin-bottom:10px">
+      <div class="brand-title">
+        <svg class="brand-icon" viewBox="0 0 64 64" aria-hidden="true">
+          <defs><linearGradient id="ls-g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#14b8a6"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient></defs>
+          <path d="M12 20c7-4 15-4 20 1 5-5 13-5 20-1v24c-7-4-15-4-20 1-5-5-13-5-20-1V20z" fill="none" stroke="url(#ls-g1)" stroke-width="4" stroke-linejoin="round"/>
+          <path d="M32 21v24" stroke="url(#ls-g1)" stroke-width="3.5" stroke-linecap="round"/>
+          <path d="M19 11a20 20 0 0 1 26 0" fill="none" stroke="#14b8a6" stroke-width="3.5" stroke-linecap="round"/>
+          <path d="M42 7l4 4-5 1.5" fill="none" stroke="#3b82f6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M45 53a20 20 0 0 1-26 0" fill="none" stroke="#3b82f6" stroke-width="3.5" stroke-linecap="round"/>
+          <path d="M22 57l-4-4 5-1.5" fill="none" stroke="#14b8a6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h1>LibrarySync</h1>
+      </div>
+      <div class="row">
+        <select id="lang-select-login" class="sm" aria-label="Language">
+          <option value="en">EN</option>
+          <option value="it">IT</option>
+          <option value="es">ES</option>
+          <option value="fr">FR</option>
+          <option value="de">DE</option>
+          <option value="pt">PT</option>
+          <option value="ja">JA</option>
+        </select>
+        <button id="btn-theme-login" type="button" class="sm" data-i18n="common.theme">Theme</button>
+      </div>
+    </div>
+    <p class="muted" style="margin-top:0" data-i18n="auth.subtitle">Enter your server Access Token to browse your library, manage e-reader sync selection, and pair KOReader.</p>
+    <form id="auth-form" class="row">
+      <input id="token-input" type="password" placeholder="Access token" data-i18n-placeholder="auth.placeholder" autocomplete="current-password" class="grow" required>
+      <button type="submit" class="primary" data-i18n="auth.unlock">Unlock</button>
+    </form>
+    <div id="auth-error" class="msg err hidden"></div>
+    <details class="token-help">
+      <summary data-i18n="auth.helpSummary">Where do I find my token?</summary>
+      <ul>
+        <li data-i18n="auth.helpDocker">Docker first run: run docker logs librarysync (or docker compose logs librarysync) to view the generated Access Token and pairing URI.</li>
+        <li data-i18n="auth.helpCli">CLI helper: run librarysync-server token on the server host.</li>
+        <li data-i18n="auth.helpConfig">Config file: open server.json and copy the "token" field.</li>
+      </ul>
+    </details>
+  </div>
+
+  <!-- App View -->
+  <div id="app-view" class="hidden">
+    <div class="card">
+      <div class="row between">
+        <div class="row" style="gap:10px">
+          <div class="brand-title">
+            <svg class="brand-icon" viewBox="0 0 64 64" aria-hidden="true">
+              <defs><linearGradient id="ls-g2" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#14b8a6"/><stop offset="100%" stop-color="#3b82f6"/></linearGradient></defs>
+              <path d="M12 20c7-4 15-4 20 1 5-5 13-5 20-1v24c-7-4-15-4-20 1-5-5-13-5-20-1V20z" fill="none" stroke="url(#ls-g2)" stroke-width="4" stroke-linejoin="round"/>
+              <path d="M32 21v24" stroke="url(#ls-g2)" stroke-width="3.5" stroke-linecap="round"/>
+              <path d="M19 11a20 20 0 0 1 26 0" fill="none" stroke="#14b8a6" stroke-width="3.5" stroke-linecap="round"/>
+              <path d="M42 7l4 4-5 1.5" fill="none" stroke="#3b82f6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M45 53a20 20 0 0 1-26 0" fill="none" stroke="#3b82f6" stroke-width="3.5" stroke-linecap="round"/>
+              <path d="M22 57l-4-4 5-1.5" fill="none" stroke="#14b8a6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <h1 id="hdr-title">LibrarySync</h1>
+          </div>
+          <span id="hdr-device" class="pill accent">E-Reader</span>
+          <span id="hdr-version" class="pill">v1.1.0</span>
+        </div>
+        <div class="row">
+          <button id="btn-pairing" type="button" class="sm" data-i18n="hdr.pairing">KOReader Pairing</button>
+          <button id="btn-sidecars" type="button" class="sm"><span data-i18n="hdr.sidecars">.sdr Backups</span> <span id="sidecar-badge" class="pill" style="padding:1px 6px">0</span></button>
+          <button id="btn-settings" type="button" class="sm" data-i18n="hdr.settings">Settings</button>
+          <select id="lang-select-app" class="sm" aria-label="Language">
+            <option value="en">EN</option>
+            <option value="it">IT</option>
+            <option value="es">ES</option>
+            <option value="fr">FR</option>
+            <option value="de">DE</option>
+            <option value="pt">PT</option>
+            <option value="ja">JA</option>
+          </select>
+          <button id="btn-theme" type="button" class="sm" data-i18n="common.theme">Theme</button>
+          <button id="btn-logout" type="button" class="sm" data-i18n="hdr.lock">Lock</button>
+        </div>
+      </div>
+
+      <div id="device-bar" class="device-bar"></div>
+
+      <div style="margin-top:12px">
+        <div class="row between">
+          <span class="muted" id="quota-summary">Selected 0 B / 0 B usable</span>
+          <span class="mono muted" id="quota-reserve">Reserve: 0 B</span>
+        </div>
+        <div class="bar"><div id="quota-fill" class="fill" style="width:0%"></div></div>
+        <div id="quota-warning" class="msg warn hidden"></div>
+      </div>
+    </div>
+
+    <div id="transfer-banner" class="banner hidden">
+      <div class="row between">
+        <div>
+          <strong id="tx-label">Transferring</strong>
+          <div class="muted" id="tx-file"></div>
+        </div>
+        <div class="mono" id="tx-stats"></div>
+      </div>
+      <div class="bar" style="margin-top:8px"><div id="tx-fill" class="fill" style="width:0%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="row between" style="margin-bottom:10px">
+        <div id="breadcrumbs" class="breadcrumbs"></div>
+        <div class="row">
+          <button id="btn-open-upload" type="button" class="primary sm" data-i18n="toolbar.upload">+ Upload</button>
+          <button id="btn-open-mkdir" type="button" class="sm" data-i18n="toolbar.mkdir">+ Folder</button>
+          <button id="btn-select-all" type="button" class="sm" data-i18n="toolbar.selectAll">Select Entire Library</button>
+          <button id="btn-clear-all" type="button" class="sm" data-i18n="toolbar.clearAll">Clear Selection</button>
+          <button id="btn-refresh" type="button" class="sm" data-i18n="toolbar.refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="row between">
+        <input id="search-input" type="search" placeholder="Search titles or folders..." data-i18n-placeholder="toolbar.search" class="grow">
+        <div class="row">
+          <div class="seg" id="filter-scope">
+            <button type="button" data-scope="all" class="active" data-i18n="scope.all">All</button>
+            <button type="button" data-scope="selected" data-i18n="scope.selected">Synced</button>
+            <button type="button" data-scope="unselected" data-i18n="scope.unselected">Archive</button>
+            <button type="button" data-scope="folders" data-i18n="scope.folders">Folders</button>
+          </div>
+          <select id="filter-format" aria-label="Filter by format">
+            <option value="" data-i18n="fmt.all">All formats</option>
+            <option value="epub">EPUB</option>
+            <option value="pdf">PDF</option>
+            <option value="comic" data-i18n="fmt.comic">CBZ / CBR</option>
+            <option value="image" data-i18n="fmt.image">Images</option>
+          </select>
+          <div class="seg" id="view-toggle">
+            <button type="button" data-view="grid" class="active" data-i18n="view.grid">Grid</button>
+            <button type="button" data-view="list" data-i18n="view.list">List</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="status-msg" class="msg hidden"></div>
+      <div id="browser-container"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Add Device Modal -->
+<div id="modal-add-device" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:560px">
+    <div class="modal-head">
+      <h2 data-i18n="dev.addTitle">Add Family E-Reader</h2>
+      <button type="button" class="sm" data-close="modal-add-device" data-i18n="common.close">Close</button>
+    </div>
+    <div class="modal-body">
+      <form id="add-device-form">
+        <div class="form-grid">
+          <label class="field"><span data-i18n="dev.name">Device Name</span>
+            <input id="add-dev-name" type="text" maxlength="80" data-i18n-placeholder="dev.namePlaceholder" placeholder="e.g. Marco's Kobo" required>
+          </label>
+          <label class="field"><span data-i18n="dev.preset">Device Preset</span>
+            <select id="add-dev-preset"></select>
+          </label>
+          <label class="field"><span data-i18n="settings.maxGb">Total Storage (GiB)</span>
+            <input id="add-dev-max-gb" type="number" min="1" max="2048" step="1" required>
+          </label>
+          <label class="field"><span data-i18n="settings.resGb">System Reserve (GiB)</span>
+            <input id="add-dev-res-gb" type="number" min="0" max="512" step="1" required>
+          </label>
+          <label class="field"><span data-i18n="settings.parallel">Parallel Streams (1–8)</span>
+            <input id="add-dev-parallel" type="number" min="1" max="8" step="1" required>
+          </label>
+          <label class="field"><span data-i18n="dev.copyFrom">Copy initial selection from</span>
+            <select id="add-dev-copy"></select>
+          </label>
+        </div>
+        <div id="add-dev-msg" class="msg hidden"></div>
+        <div class="row" style="justify-content:flex-end;margin-top:16px">
+          <button type="button" data-close="modal-add-device" data-i18n="common.cancel">Cancel</button>
+          <button type="submit" class="primary" data-i18n="dev.create">Create Device</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div id="modal-settings" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 data-i18n="settings.title">Device &amp; Storage Settings</h2>
+      <button type="button" class="sm" data-close="modal-settings" data-i18n="common.close">Close</button>
+    </div>
+    <div class="modal-body">
+      <form id="settings-form">
+        <div class="form-grid">
+          <label class="field"><span data-i18n="settings.libName">Library Name</span>
+            <input id="set-lib-name" type="text" maxlength="80" required>
+          </label>
+          <label class="field"><span data-i18n="settings.preset">Device Preset</span>
+            <select id="set-preset"></select>
+          </label>
+          <label class="field"><span data-i18n="settings.devName">Device Name</span>
+            <input id="set-dev-name" type="text" maxlength="80" required>
+          </label>
+          <label class="field"><span data-i18n="settings.maxGb">Total Storage (GiB)</span>
+            <input id="set-max-gb" type="number" min="1" max="2048" step="1" required>
+          </label>
+          <label class="field"><span data-i18n="settings.resGb">System Reserve (GiB)</span>
+            <input id="set-res-gb" type="number" min="0" max="512" step="1" required>
+          </label>
+          <label class="field"><span data-i18n="settings.parallel">Parallel Streams (1–8)</span>
+            <input id="set-parallel" type="number" min="1" max="8" step="1" required>
+          </label>
+        </div>
+        <div class="row between" style="margin-top:16px">
+          <div class="row">
+            <button id="btn-rotate-token" type="button" class="danger sm" data-i18n="settings.rotateMaster">Rotate Master Token</button>
+            <span id="rotate-token-hint" class="muted">Invalidates old token immediately</span>
+          </div>
+          <div class="row">
+            <button id="btn-delete-device" type="button" class="danger sm hidden" data-i18n="dev.deleteBtn">Delete Device</button>
+            <button type="submit" class="primary" data-i18n="settings.save">Save Settings</button>
+          </div>
+        </div>
+        <div id="settings-msg" class="msg hidden"></div>
+        <div id="rotated-token-box" class="codebox hidden">
+          <div class="muted" data-i18n="settings.rotatedLabel">New Token:</div>
+          <div id="rotated-token-val" class="mono"></div>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Pairing Modal -->
+<div id="modal-pairing" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <div class="row">
+        <h2 data-i18n="pair.title">Pair KOReader (librarysync.koplugin)</h2>
+        <span id="pair-device-pill" class="pill accent"></span>
+      </div>
+      <button type="button" class="sm" data-close="modal-pairing" data-i18n="common.close">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="row" style="margin-bottom:10px">
+        <span id="pair-scope-pill" class="pill"></span>
+      </div>
+      <ol style="margin-top:0;padding-left:20px">
+        <li data-i18n="pair.step1">Install librarysync.koplugin in koreader/plugins/ and restart KOReader.</li>
+        <li data-i18n="pair.step2">Open Tools → Library Sync → Quick setup and paste the lsync:// code below (or place client.json into koreader/settings/librarysync/client.json).</li>
+        <li data-i18n="pair.step3">Tap Test server connection, then Sync library now.</li>
+      </ol>
+      <div class="muted"><span data-i18n="pair.urls">Server URLs:</span> <span id="pair-urls" class="mono"></span></div>
+      <div class="codebox mono" id="pair-code">Loading...</div>
+      <div class="row between">
+        <div class="row">
+          <button id="btn-copy-pair" type="button" class="primary sm" data-i18n="pair.copy">Copy lsync:// code</button>
+          <button id="btn-dl-client" type="button" class="sm" data-i18n="pair.dlClient">Download client.json</button>
+          <span id="pair-msg" class="muted"></span>
+        </div>
+        <button id="btn-pair-rotate" type="button" class="danger sm" data-i18n="pair.rotateSync">Rotate Sync Token</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Sidecars Modal -->
+<div id="modal-sidecars" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <div class="row">
+        <h2 data-i18n="sdr.title">.sdr Reading Notes Backups</h2>
+        <span id="sidecars-device-pill" class="pill accent"></span>
+      </div>
+      <button type="button" class="sm" data-close="modal-sidecars" data-i18n="common.close">Close</button>
+    </div>
+    <div class="modal-body" id="sidecars-body">
+      <p class="muted" data-i18n="sdr.loading">Loading backups...</p>
+    </div>
+  </div>
+</div>
+
+<!-- Upload Modal -->
+<div id="modal-upload" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:560px">
+    <div class="modal-head">
+      <h2 data-i18n="up.title">Upload Books or Comics</h2>
+      <button type="button" class="sm" data-close="modal-upload" data-i18n="common.close">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="muted" style="margin-bottom:10px"><span data-i18n="up.dest">Destination folder:</span> <span id="upload-target-dir" class="mono">/</span></div>
+      <div id="upload-drop" class="upload-drop">
+        <div style="font-weight:600;margin-bottom:4px" data-i18n="up.drop">Drop files here or click to choose</div>
+        <div class="muted" data-i18n="up.supports">Supports EPUB, PDF, CBZ, CBR, MOBI, AZW3, TXT, images</div>
+        <input id="upload-file-input" type="file" multiple class="hidden">
+      </div>
+      <label class="row" style="margin-top:12px;cursor:pointer;font-size:.88rem">
+        <input id="upload-autosync" type="checkbox" checked>
+        <span id="upload-autosync-label">Sync to E-Reader immediately</span>
+      </label>
+      <div id="upload-progress-wrap" class="hidden" style="margin-top:12px">
+        <div class="row between">
+          <span id="upload-progress-label" class="muted">Uploading...</span>
+          <span id="upload-progress-pct" class="mono">0%</span>
+        </div>
+        <div class="bar"><div id="upload-progress-fill" class="fill" style="width:0%"></div></div>
+      </div>
+      <div id="upload-msg" class="msg hidden"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Create Folder Modal -->
+<div id="modal-mkdir" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:440px">
+    <div class="modal-head">
+      <h2 data-i18n="mkdir.title">Create New Folder</h2>
+      <button type="button" class="sm" data-close="modal-mkdir" data-i18n="common.cancel">Cancel</button>
+    </div>
+    <div class="modal-body">
+      <form id="mkdir-form">
+        <div class="muted" style="margin-bottom:10px"><span data-i18n="mkdir.parent">Parent folder:</span> <span id="mkdir-parent" class="mono">/</span></div>
+        <label class="field"><span data-i18n="mkdir.name">Folder Name</span>
+          <input id="mkdir-name" type="text" placeholder="e.g. Sci-Fi" data-i18n-placeholder="mkdir.placeholder" required>
+        </label>
+        <div id="mkdir-msg" class="msg hidden"></div>
+        <div class="row" style="justify-content:flex-end;margin-top:14px">
+          <button type="button" data-close="modal-mkdir" data-i18n="common.cancel">Cancel</button>
+          <button type="submit" class="primary" data-i18n="mkdir.submit">Create Folder</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Move Item Modal -->
+<div id="modal-move" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:480px">
+    <div class="modal-head">
+      <h2 data-i18n="move.title">Move Item</h2>
+      <button type="button" class="sm" data-close="modal-move" data-i18n="common.cancel">Cancel</button>
+    </div>
+    <div class="modal-body">
+      <form id="move-form">
+        <div class="muted" style="margin-bottom:10px"><span data-i18n="move.moving">Moving:</span> <span id="move-src-label" class="mono"></span></div>
+        <label class="field" style="margin-bottom:10px"><span data-i18n="move.quick">Quick-select destination</span>
+          <select id="move-dst-select"></select>
+        </label>
+        <label class="field"><span data-i18n="move.dst">Destination folder path (leave empty for library root)</span>
+          <input id="move-dst-input" type="text" placeholder="e.g. Manga/Extras (empty = /)" data-i18n-placeholder="move.placeholder">
+        </label>
+        <div id="move-msg" class="msg hidden"></div>
+        <div class="row" style="justify-content:flex-end;margin-top:14px">
+          <button type="button" data-close="modal-move" data-i18n="common.cancel">Cancel</button>
+          <button type="submit" class="primary" data-i18n="move.submit">Move Here</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Preview / Reader Modal -->
+<div id="modal-preview" class="modal-backdrop hidden">
+  <div id="preview-dialog" class="modal wide">
+    <div class="modal-head">
+      <h2 id="preview-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n="reader.preview">Preview</h2>
+      <div class="row" style="flex-shrink:0">
+        <button id="btn-preview-fs" type="button" class="sm" data-i18n="common.fullscreen">Fullscreen</button>
+        <button id="btn-preview-dl" type="button" class="sm" data-i18n="common.download">Download</button>
+        <button type="button" class="sm" data-close="modal-preview" data-i18n="common.close">Close</button>
+      </div>
+    </div>
+    <div class="modal-body" id="preview-body"></div>
+  </div>
+</div>
+
+<!-- Quota Exceeded Confirm Modal -->
+<div id="modal-quota" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:480px">
+    <div class="modal-head">
+      <h2 data-i18n="quota.title">Capacity Reserve Exceeded</h2>
+      <button type="button" class="sm" data-close="modal-quota" data-i18n="common.cancel">Cancel</button>
+    </div>
+    <div class="modal-body">
+      <p id="quota-modal-text"></p>
+      <div class="row" style="justify-content:flex-end;margin-top:16px">
+        <button type="button" data-close="modal-quota" data-i18n="common.cancel">Cancel</button>
+        <button id="btn-force-select" type="button" class="primary" data-i18n="quota.force">Force Select Anyway</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/i18n.js"></script>
+<script src="/static/reader.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

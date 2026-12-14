@@ -13,12 +13,13 @@ Browse your book & manga library in any browser, toggle which folders or titles 
 
 ## Features
 
-- **Visual Web UI (zero CDN deps):** Dark/light responsive interface with Bearer-authenticated cover thumbnails, grid/list views, breadcrumbs, inline PDF/CBZ/EPUB/image reader, and live transfer banner.
-- **Smart Folder Selection & Quota Guard:** Toggle whole folders or individual books. Deselecting one volume inside a synced folder automatically expands that folder into its remaining siblings, and warns before exceeding your e-reader's usable capacity (`max_bytes - reserve_bytes`).
-- **Fast HTTP/1.1 Sync Protocol (`/v1/`):** `Keep-Alive`, `ETag`, and `206 Partial Content` byte-range streaming for multi-stream parallel downloads and resume support, 100% compatible with `librarysync.koplugin`.
-- **Automatic Cover Extraction:** Extracts covers from `.epub` (OPF metadata), `.cbz`/`.cbr` (natural-sorted first page), `.pdf` (`pdftoppm` / `gs`), folder inheritance, or clean SVG fallbacks, cached under `cache/covers/`.
-- **Safe `.sdr` Note Backups:** Stores and lists `.sdr` sidecar tar backups uploaded by KOReader before book updates or removals.
-- **Backward Compatible:** Reads existing `server.json` configurations and legacy symlink selections seamlessly.
+- **Multi-Device Family Profiles:** Manage multiple e-readers from a single server with independent folder/book sync selections, storage quotas, per-device `.sdr` backup isolation, distinct `library_id` namespaces, and sync-only device tokens (blocked from Web UI admin routes).
+- **Modular Visual Web UI (zero CDN deps, 7 languages):** Clean `frontend/` (`index.html`, `styles.css`, `i18n.js`, `reader.js`, `app.js`) with auto-detected 7-language i18n (`EN`, `IT`, `ES`, `FR`, `DE`, `PT`, `JA`), device switcher bar, split drag-and-drop sync divider, dark/light responsive interface, inline PDF/CBZ/CBR/EPUB/image reader, and live transfer banner.
+- **Smart Folder Selection & Quota Guard:** Toggle or drag whole folders or individual books per device. Deselecting one volume inside a synced folder automatically expands that folder into its remaining siblings, and warns before exceeding each e-reader's usable capacity (`max_bytes - reserve_bytes`).
+- **Fast HTTP/1.1 Sync Protocol (`/v1/` & `/d/<id>/v1/`):** `Keep-Alive`, `gzip` response compression, `ETag` / `304 Not Modified` caching, and `206 Partial Content` byte-range streaming for multi-stream parallel downloads and resume support, 100% compatible with `librarysync.koplugin`.
+- **Automatic Cover Extraction:** Extracts covers from `.epub` (OPF metadata), `.cbz`/`.cbr` (natural-sorted first page), `.pdf` (`pdftoppm` / `gs`), folder inheritance, or clean SVG fallbacks, cached under `cache/covers/` with bounded worker concurrency and `ETag` caching.
+- **Safe `.sdr` Note Backups:** Stores and lists `.sdr` sidecar tar backups per device uploaded by KOReader before book updates or removals.
+- **Backward Compatible:** Auto-hydrates existing `server.json` configurations and mirrors the default device back to top-level fields seamlessly.
 
 ## Quick Start
 
@@ -52,7 +53,7 @@ python3 -m librarysync_server serve --library-dir /path/to/books --config ./serv
 
 ## CLI & Environment Variables
 
-Commands: `serve`, `init`, `token`, `status`, `list`, `select`, `manifest`, `hash`.
+Commands: `serve`, `init`, `token`, `devices`, `status`, `list`, `select`, `manifest`, `hash` (`status`, `list`, `select`, `manifest`, and `token` accept `--device <id>`).
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |

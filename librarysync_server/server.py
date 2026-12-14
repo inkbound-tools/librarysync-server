@@ -1,20 +1,17 @@
-"""Core LibrarySync HTTP/1.1 server, manifest builder, selection manager, and sidecar store."""
+"""Core LibrarySync HTTP/1.1 server, manifest builder, multi-device selection manager, and sidecar store."""
 from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import hmac
-import html
-from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
-import io
 import json
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
-import posixpath
 import re
 import secrets
 import shutil
@@ -26,8 +23,6 @@ import threading
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 import uuid
-import xml.etree.ElementTree as ET
-import zipfile
 
 from . import __version__
 from .covers import (
@@ -40,6 +35,17 @@ from .covers import (
     read_comic_page,
     resolve_under_root,
 )
+from .epub import (
+    _EpubHtmlSanitizer,
+    _extract_epub_preview,
+    _extract_html_heading,
+    _parse_epub_book,
+    _resolve_zip_href,
+    _sanitize_epub_html,
+    extract_epub_preview,
+    parse_epub_book,
+    sanitize_epub_html,
+)
 
 GiB = 1024 ** 3
 FORMATS = BOOK_EXTS
@@ -48,6 +54,16 @@ MAX_JSON_BODY = 2 * 1024 * 1024
 MAX_UPLOAD_BYTES = 2 * GiB
 MAX_EPUB_CHAPTER_BYTES = 8 * 1024 * 1024
 DEFAULT_PORT = 8093
+DEFAULT_DEVICE_ID = "default"
+_DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_GZIP_MIN_BYTES = 512
+
+_STATIC_WHITELIST: dict[str, str] = {
+    "styles.css": "text/css; charset=utf-8",
+    "i18n.js": "application/javascript; charset=utf-8",
+    "reader.js": "application/javascript; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
 
 DEVICE_PRESETS: dict[str, dict[str, object]] = {
     "kindle-scribe-64": {
@@ -111,6 +127,18 @@ class QuotaExceededError(ValueError):
         self.usable_bytes = usable_bytes
         self.max_bytes = max_bytes
         self.reserve_bytes = reserve_bytes
+
+
+class UnknownDeviceError(FileNotFoundError):
+    """Raised when a requested device_id does not exist."""
+
+
+class DeviceConflictError(ValueError):
+    """Raised when a device operation conflicts with state constraints (e.g., last device)."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -228,11 +256,15 @@ def build_pairing_code(urls: list[str], token: str, *, parallel: int | None = No
     return "lsync://" + encoded
 
 
-def load_web_ui_html() -> str:
-    pkg_file = Path(__file__).with_name("web_ui.html")
+def load_frontend_bytes(filename: str) -> bytes:
+    pkg_file = Path(__file__).with_name("frontend") / filename
     if pkg_file.is_file():
-        return pkg_file.read_text(encoding="utf-8")
-    return resources.files("librarysync_server").joinpath("web_ui.html").read_text(encoding="utf-8")
+        return pkg_file.read_bytes()
+    return resources.files("librarysync_server").joinpath("frontend", filename).read_bytes()
+
+
+def load_web_ui_html() -> str:
+    return load_frontend_bytes("index.html").decode("utf-8")
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -260,8 +292,51 @@ def _usable_bytes(max_bytes: int, reserve_bytes: int) -> int:
     return max_bytes
 
 
+def _slugify_device_id(name: str, existing: set[str]) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:36] or "device"
+    if base == "all":
+        base = "device"
+    cand = base
+    idx = 2
+    while cand in existing:
+        suffix = f"-{idx}"
+        cand = base[: max(1, 48 - len(suffix))] + suffix
+        idx += 1
+    return cand
+
+
+def _normalize_device_entry(
+    dev_id: str,
+    raw_dev: dict,
+    *,
+    is_default: bool,
+    fallback: dict,
+    legacy_symlink_mode: bool,
+) -> dict:
+    tok_raw = raw_dev.get("token")
+    tok = str(tok_raw).strip() if isinstance(tok_raw, str) and tok_raw.strip() else None
+    max_b = int(raw_dev.get("max_bytes") or fallback["max_bytes"])
+    res_b = int(raw_dev["reserve_bytes"]) if raw_dev.get("reserve_bytes") is not None else int(fallback["reserve_bytes"])
+    entry: dict[str, object] = {
+        "id": dev_id,
+        "name": str(raw_dev.get("name") or raw_dev.get("device_name") or fallback["device_name"]),
+        "preset": str(raw_dev.get("preset") or fallback["preset"]),
+        "max_bytes": max_b,
+        "reserve_bytes": res_b,
+        "parallel_downloads": max(1, min(8, int(raw_dev.get("parallel_downloads") or fallback["parallel_downloads"]))),
+        "token": tok,
+        "created_at": str(raw_dev.get("created_at") or _utc_now_iso()),
+    }
+    if "selected_paths" in raw_dev:
+        sel = raw_dev.get("selected_paths")
+        entry["selected_paths"] = list(sel) if isinstance(sel, list) else sel
+    elif not (is_default and legacy_symlink_mode):
+        entry["selected_paths"] = list(fallback["selected_paths"]) if isinstance(fallback.get("selected_paths"), list) else fallback.get("selected_paths")
+    return entry
+
+
 def normalize_server_config(raw: dict, config_path: Path) -> dict:
-    """Normalize config dict while preserving backward-compatible keys."""
+    """Normalize config dict while preserving backward-compatible keys and multi-device profiles."""
     cfg = dict(raw)
     base_dir = config_path.resolve().parent
     cfg.setdefault("version", 1)
@@ -292,17 +367,92 @@ def normalize_server_config(raw: dict, config_path: Path) -> dict:
     cfg["library_name"] = str(cfg.get("library_name") or "LibrarySync")
     cfg["parallel_downloads"] = max(1, min(8, int(cfg.get("parallel_downloads") or 4)))
     cfg["preset"] = str(cfg.get("preset") or "custom")
-    if "selected_paths" not in cfg and not cfg.get("selection_dir"):
+    legacy_symlink_mode = bool(cfg.get("selection_dir")) and "selected_paths" not in raw
+    if "selected_paths" not in cfg and not legacy_symlink_mode:
         cfg["selected_paths"] = None
+
+    raw_devices = cfg.get("devices")
+    default_id = str(cfg.get("default_device_id") or DEFAULT_DEVICE_ID).strip() or DEFAULT_DEVICE_ID
+    if not _DEVICE_ID_RE.fullmatch(default_id):
+        default_id = DEFAULT_DEVICE_ID
+
+    top_fallback = {
+        "device_name": cfg["device_name"],
+        "preset": cfg["preset"],
+        "max_bytes": cfg["max_bytes"],
+        "reserve_bytes": cfg["reserve_bytes"],
+        "parallel_downloads": cfg["parallel_downloads"],
+        "selected_paths": cfg.get("selected_paths"),
+    }
+
+    devices: dict[str, dict] = {}
+    if isinstance(raw_devices, dict) and raw_devices:
+        if default_id not in raw_devices:
+            if DEFAULT_DEVICE_ID in raw_devices:
+                default_id = DEFAULT_DEVICE_ID
+            else:
+                first_valid = next((str(k) for k in raw_devices if _DEVICE_ID_RE.fullmatch(str(k))), None)
+                if first_valid:
+                    default_id = first_valid
+
+        for k, v in raw_devices.items():
+            did = str(k).strip()
+            if not _DEVICE_ID_RE.fullmatch(did) or not isinstance(v, dict):
+                continue
+            is_def = did == default_id
+            fb = top_fallback if is_def else {
+                "device_name": "E-Reader",
+                "preset": "custom",
+                "max_bytes": 40 * GiB,
+                "reserve_bytes": 4 * GiB,
+                "parallel_downloads": 4,
+                "selected_paths": [],
+            }
+            devices[did] = _normalize_device_entry(
+                did, v, is_default=is_def, fallback=fb, legacy_symlink_mode=legacy_symlink_mode,
+            )
+
+    if default_id not in devices:
+        devices[default_id] = _normalize_device_entry(
+            default_id,
+            {
+                "id": default_id,
+                "name": cfg["device_name"],
+                "preset": cfg["preset"],
+                "max_bytes": cfg["max_bytes"],
+                "reserve_bytes": cfg["reserve_bytes"],
+                "parallel_downloads": cfg["parallel_downloads"],
+                "token": None,
+                **({"selected_paths": cfg["selected_paths"]} if "selected_paths" in cfg else {}),
+            },
+            is_default=True,
+            fallback=top_fallback,
+            legacy_symlink_mode=legacy_symlink_mode,
+        )
+
+    cfg["default_device_id"] = default_id
+    cfg["devices"] = devices
+
+    # Mirror default device back to top-level fields for 100% backward compatibility
+    def_dev = devices[default_id]
+    cfg["device_name"] = def_dev["name"]
+    cfg["preset"] = def_dev["preset"]
+    cfg["max_bytes"] = int(def_dev["max_bytes"])
+    cfg["reserve_bytes"] = int(def_dev["reserve_bytes"])
+    cfg["parallel_downloads"] = int(def_dev["parallel_downloads"])
+    if "selected_paths" in def_dev:
+        sel = def_dev["selected_paths"]
+        cfg["selected_paths"] = list(sel) if isinstance(sel, list) else sel
     return cfg
 
 
 class Library:
-    """Thread-safe library scanner, manifest builder, selection manager, and state store."""
+    """Thread-safe library scanner, multi-device manifest builder, selection manager, and state store."""
 
     def __init__(self, config: dict, config_path: Path):
         self.config_path = config_path.resolve()
         self.config = normalize_server_config(config, self.config_path)
+        self._config_mtime_ns: int | None = self._read_config_mtime()
         self.canonical = Path(self.config["library_dir"]).resolve()
         self.selection = Path(self.config["selection_dir"]).resolve() if self.config.get("selection_dir") else self.canonical
         self.cache_dir = Path(self.config["cache_dir"]).resolve()
@@ -311,9 +461,15 @@ class Library:
         self.legacy_hashes_path = self.config_path.parent / "cache" / "hashes.json"
         self.state_path = self.cache_dir / "transfer_state.json"
         self.lock = threading.RLock()
+
+        self._entries: dict[str, dict[str, dict]] = {}
+        self._last_scans: dict[str, float] = {}
+        self._snapshots: dict[str, dict] = {}
+        # Backward-compatible mirrors for default device
         self.entries: dict[str, dict] = {}
         self.last_scan = 0.0
         self.snapshot: dict | None = None
+
         self.covers = CoverCache(self.canonical, self.cache_dir)
 
         self.hashes: dict[str, dict] = {}
@@ -335,17 +491,142 @@ class Library:
                     self.transfer_state = loaded_st
             except (OSError, ValueError):
                 pass
-        # Reset transient active streams on fresh server boot
-        self.transfer_state["active_streams"] = {}
-        self.transfer_state["active_file"] = None
+        self._init_transfer_state()
 
-    def _uses_json_selection(self) -> bool:
-        return "selected_paths" in self.config
+    @property
+    def default_device_id(self) -> str:
+        return str(self.config.get("default_device_id") or DEFAULT_DEVICE_ID)
 
-    def _parse_selection(self) -> tuple[bool, bool, list[str]]:
-        if not self._uses_json_selection():
+    def _read_config_mtime(self) -> int | None:
+        try:
+            return self.config_path.stat().st_mtime_ns if self.config_path.is_file() else None
+        except OSError:
+            return None
+
+    def _init_transfer_state(self) -> None:
+        def_id = self.default_device_id
+        devs = self.transfer_state.get("devices")
+        if not isinstance(devs, dict):
+            devs = {}
+            migrated = {
+                k: v for k, v in self.transfer_state.items()
+                if k != "devices"
+            }
+            devs[def_id] = migrated
+            self.transfer_state["devices"] = devs
+        for did in list(devs.keys()):
+            if not isinstance(devs[did], dict):
+                devs[did] = {}
+            devs[did]["active_streams"] = {}
+            devs[did]["active_file"] = None
+        devs.setdefault(def_id, {"active_streams": {}, "active_file": None})
+        self._mirror_default_transfer_state()
+
+    def _mirror_default_transfer_state(self) -> None:
+        def_id = self.default_device_id
+        devs = self.transfer_state.setdefault("devices", {})
+        def_st = devs.setdefault(def_id, {})
+        mirror_keys = (
+            "session_started_at", "served_digests", "served_bytes", "bytes_sent",
+            "last_file", "active_file", "active_streams", "client_ip", "snapshot_id",
+            "total_files", "total_bytes", "last_manifest_at", "last_activity_at",
+            "client_report", "last_sidecar_at", "last_sidecar_files",
+        )
+        for k in mirror_keys:
+            if k in def_st:
+                self.transfer_state[k] = def_st[k]
+            else:
+                self.transfer_state.pop(k, None)
+
+    def _device_tx(self, device_id: str | None = None) -> dict:
+        did = self._resolve_device_id(device_id)
+        devs = self.transfer_state.setdefault("devices", {})
+        return devs.setdefault(did, {"active_streams": {}, "active_file": None})
+
+    def _sync_default_mirrors(self) -> None:
+        def_id = self.default_device_id
+        def_dev = self.config["devices"][def_id]
+        self.config["device_name"] = def_dev["name"]
+        self.config["preset"] = def_dev["preset"]
+        self.config["max_bytes"] = int(def_dev["max_bytes"])
+        self.config["reserve_bytes"] = int(def_dev["reserve_bytes"])
+        self.config["parallel_downloads"] = int(def_dev["parallel_downloads"])
+        if "selected_paths" in def_dev:
+            sel = def_dev["selected_paths"]
+            self.config["selected_paths"] = list(sel) if isinstance(sel, list) else sel
+        self.snapshot = self._snapshots.get(def_id)
+        self.entries = self._entries.get(def_id, {})
+        self.last_scan = self._last_scans.get(def_id, 0.0)
+
+    def _maybe_reload_config(self) -> None:
+        cur_mtime = self._read_config_mtime()
+        if cur_mtime is None or self._config_mtime_ns is None or cur_mtime == self._config_mtime_ns:
+            return
+        try:
+            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        def_id = str(raw.get("default_device_id") or self.default_device_id)
+        raw_devs = raw.get("devices")
+        old_devs = self.config.get("devices", {})
+        if isinstance(raw_devs, dict) and def_id in raw_devs and isinstance(raw_devs[def_id], dict) and def_id in old_devs:
+            old_def = old_devs[def_id]
+            new_def = raw_devs[def_id]
+            for top_k, dev_k in (
+                ("selected_paths", "selected_paths"),
+                ("device_name", "name"),
+                ("preset", "preset"),
+                ("max_bytes", "max_bytes"),
+                ("reserve_bytes", "reserve_bytes"),
+                ("parallel_downloads", "parallel_downloads"),
+            ):
+                if raw.get(top_k) != self.config.get(top_k) and new_def.get(dev_k) == old_def.get(dev_k):
+                    new_def[dev_k] = raw.get(top_k)
+        self.config = normalize_server_config(raw, self.config_path)
+        self._config_mtime_ns = cur_mtime
+        self._snapshots.clear()
+        self._entries.clear()
+        self._last_scans.clear()
+        self._sync_default_mirrors()
+
+    def _resolve_device_id(self, device_id: str | None = None) -> str:
+        did = (device_id or "").strip() or self.default_device_id
+        if did not in self.config["devices"]:
+            raise UnknownDeviceError(f"Unknown device: {did}")
+        return did
+
+    def _resolve_device(self, device_id: str | None = None) -> tuple[str, dict]:
+        did = self._resolve_device_id(device_id)
+        return did, self.config["devices"][did]
+
+    def _device_library_id(self, device_id: str) -> str:
+        base_id = str(self.config["library_id"])
+        if device_id == self.default_device_id:
+            return base_id
+        return f"{base_id}:{device_id}"
+
+    def _sidecars_dir_for(self, device_id: str | None = None) -> Path:
+        did = self._resolve_device_id(device_id)
+        if did == self.default_device_id:
+            return self.sidecars_dir
+        if not _DEVICE_ID_RE.fullmatch(did):
+            raise ValueError(f"Unsafe device id: {did!r}")
+        sub = (self.sidecars_dir / did).resolve()
+        if not sub.is_relative_to(self.sidecars_dir) or sub == self.sidecars_dir:
+            raise ValueError(f"Unsafe sidecars directory for device {did!r}")
+        return sub
+
+    def _uses_json_selection(self, device_id: str | None = None) -> bool:
+        _, dev = self._resolve_device(device_id)
+        return "selected_paths" in dev
+
+    def _parse_selection(self, device_id: str | None = None) -> tuple[bool, bool, list[str]]:
+        did, dev = self._resolve_device(device_id)
+        if not self._uses_json_selection(did):
             return False, False, []
-        raw = self.config.get("selected_paths")
+        raw = dev.get("selected_paths")
         if raw is None or raw == ["*"]:
             return True, True, []
         if not isinstance(raw, list):
@@ -368,19 +649,43 @@ class Library:
         return any(rel == sel or rel.startswith(sel + "/") or sel.startswith(rel + "/") for sel in selected_list)
 
     def _save_config(self) -> None:
+        self._sync_default_mirrors()
         if "sidecar_backup_dir" in self.config:
             self.config["sidecar_backup_dir"] = self.config["sidecars_dir"]
         atomic_json(self.config_path, self.config)
+        self._config_mtime_ns = self._read_config_mtime()
 
     def _save_state(self) -> None:
+        self._mirror_default_transfer_state()
         atomic_json(self.state_path, self.transfer_state)
 
-    def manifest(self, force: bool = False, enforce_limit: bool = True) -> dict:
+    def authenticate_bearer(self, header_val: str | None) -> tuple[str, str | None] | None:
+        """Return ('master', None), ('device', dev_id), or None if unauthorized."""
+        if not header_val or not header_val.startswith("Bearer "):
+            return None
+        supplied = header_val[7:].encode("utf-8")
         with self.lock:
-            if not force and enforce_limit and self.snapshot is not None and time.monotonic() - self.last_scan < 3:
-                return self.snapshot
+            self._maybe_reload_config()
+            master = str(self.config.get("token") or "").encode("utf-8")
+            if master and hmac.compare_digest(supplied, master):
+                return ("master", None)
+            for did, dev in self.config.get("devices", {}).items():
+                dtok = dev.get("token")
+                if isinstance(dtok, str) and dtok:
+                    if hmac.compare_digest(supplied, dtok.encode("utf-8")):
+                        return ("device", did)
+        return None
 
-            json_mode, select_all, selected_list = self._parse_selection()
+    def manifest(self, device_id: str | None = None, force: bool = False, enforce_limit: bool = True) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did, dev = self._resolve_device(device_id)
+            cached_snap = self._snapshots.get(did)
+            last_scan = self._last_scans.get(did, 0.0)
+            if not force and enforce_limit and cached_snap is not None and time.monotonic() - last_scan < 3:
+                return cached_snap
+
+            json_mode, select_all, selected_list = self._parse_selection(did)
             if json_mode:
                 if not self.canonical.is_dir():
                     raise ValueError("Library directory is unavailable")
@@ -446,7 +751,7 @@ class Library:
 
             walk(walk_root, "", frozenset())
             total = sum(item["size"] for item in files)
-            max_bytes = int(self.config["max_bytes"])
+            max_bytes = int(dev["max_bytes"])
             if enforce_limit and total > max_bytes:
                 raise ValueError("Selection exceeds configured max_bytes limit")
 
@@ -455,14 +760,15 @@ class Library:
             ).hexdigest()
             snap = {
                 "version": 1,
-                "library_id": self.config["library_id"],
+                "library_id": self._device_library_id(did),
+                "device_id": did,
                 "snapshot_id": snapshot_id,
                 "library_name": self.config.get("library_name", "LibrarySync"),
-                "device_name": self.config.get("device_name", "E-Reader"),
-                "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "device_name": str(dev["name"]),
+                "generated_at": _utc_now_iso(),
                 "max_bytes": max_bytes,
-                "reserve_bytes": int(self.config["reserve_bytes"]),
-                "parallel_downloads": int(self.config.get("parallel_downloads") or 4),
+                "reserve_bytes": int(dev["reserve_bytes"]),
+                "parallel_downloads": int(dev.get("parallel_downloads") or 4),
                 "total_files": len(files),
                 "total_bytes": total,
                 "files": files,
@@ -470,9 +776,13 @@ class Library:
             self.hashes = cache
             atomic_json(self.index_path, cache)
             if enforce_limit:
-                self.snapshot = snap
-                self.entries = entries
-                self.last_scan = time.monotonic()
+                self._snapshots[did] = snap
+                self._entries[did] = entries
+                self._last_scans[did] = time.monotonic()
+                if did == self.default_device_id:
+                    self.snapshot = snap
+                    self.entries = entries
+                    self.last_scan = self._last_scans[did]
             return snap
 
     def rebuild_index(self, force: bool = False) -> dict:
@@ -526,10 +836,11 @@ class Library:
                 "index_path": str(self.index_path),
             }
 
-    def file(self, digest: str) -> dict | None:
+    def file(self, digest: str, device_id: str | None = None) -> dict | None:
         with self.lock:
-            self.manifest()
-            entry = self.entries.get(digest)
+            did = self._resolve_device_id(device_id)
+            self.manifest(device_id=did)
+            entry = self._entries.get(did, {}).get(digest)
             if entry is not None and fingerprint(entry["physical"]) != entry["fingerprint"]:
                 raise ValueError("File changed on server; retry sync")
             return entry
@@ -611,8 +922,10 @@ class Library:
                     sb_count += sz
         return f_count, b_count, sf_count, sb_count
 
-    def browse(self, rel_path: str = "") -> dict:
+    def browse(self, rel_path: str = "", device_id: str | None = None) -> dict:
         with self.lock:
+            self._maybe_reload_config()
+            did, _ = self._resolve_device(device_id)
             if not self.canonical.is_dir():
                 raise ValueError("Library directory is unavailable")
             norm_path = "" if not rel_path.strip("/") else normalize_rel_path(rel_path)
@@ -620,7 +933,7 @@ class Library:
             if not target.is_dir():
                 raise ValueError(f"Not a directory: {norm_path}")
 
-            json_mode, select_all, selected_list = self._parse_selection()
+            json_mode, select_all, selected_list = self._parse_selection(did)
             legacy_selected = set() if json_mode else self._legacy_symlink_selected()
 
             prefix = f"{norm_path}/" if norm_path else ""
@@ -708,9 +1021,10 @@ class Library:
                     acc.append(part)
                     breadcrumbs.append({"name": part, "path": "/".join(acc)})
 
-            overview = self.overview()
+            overview = self.overview(device_id=did)
             return {
                 "ok": True,
+                "device_id": did,
                 "path": norm_path,
                 "breadcrumbs": breadcrumbs,
                 "items": entries,
@@ -719,7 +1033,6 @@ class Library:
 
     def _remove_with_expansion(self, current: list[str], target_rel: str) -> list[str]:
         items = list(current)
-        # Iteratively expand any selected ancestor of target_rel
         changed = True
         while changed:
             changed = False
@@ -735,20 +1048,17 @@ class Library:
                     if entry not in next_items:
                         next_items.append(entry)
             items = next_items
-        # Remove target_rel and any descendants under target_rel
         return [
             entry for entry in items
             if entry != target_rel and not entry.startswith(target_rel + "/")
         ]
 
     def _add_with_collapse(self, current: list[str], target_rel: str) -> list[str]:
-        # Already covered by self or an ancestor
         if any(target_rel == entry or target_rel.startswith(entry + "/") for entry in current):
             return list(current)
         items = [entry for entry in current if not entry.startswith(target_rel + "/")]
         items.append(target_rel)
 
-        # Collapse upward when all valid children of a parent folder are selected
         cur_target = target_rel
         while "/" in cur_target:
             parent = cur_target.rsplit("/", 1)[0]
@@ -769,6 +1079,7 @@ class Library:
     def update_selection(
         self,
         *,
+        device_id: str | None = None,
         selected_paths: object = ...,
         action: str | None = None,
         path: str | None = None,
@@ -777,10 +1088,12 @@ class Library:
         force: bool = False,
     ) -> dict:
         with self.lock:
+            self._maybe_reload_config()
+            did, dev = self._resolve_device(device_id)
             if not self.canonical.is_dir():
                 raise ValueError("Library directory is unavailable")
 
-            json_mode, select_all, current_list = self._parse_selection()
+            json_mode, select_all, current_list = self._parse_selection(did)
             if not json_mode:
                 current_list = sorted(self._legacy_symlink_selected())
 
@@ -830,20 +1143,18 @@ class Library:
             else:
                 raise ValueError("Specify selected_paths or a valid selection action")
 
-            prev_config = dict(self.config)
-            prev_snapshot = self.snapshot
-            prev_entries = self.entries
-            prev_hashes = self.hashes
-            prev_last_scan = self.last_scan
+            had_selected_key = "selected_paths" in dev
+            prev_selected = dev.get("selected_paths")
+            prev_snapshot = self._snapshots.get(did)
+            prev_entries = self._entries.get(did)
+            prev_last_scan = self._last_scans.get(did)
 
-            cand_config = dict(self.config)
-            cand_config["selected_paths"] = normalized
-            self.config = cand_config
+            dev["selected_paths"] = normalized
             try:
-                cand_snap = self.manifest(force=True, enforce_limit=False)
+                cand_snap = self.manifest(device_id=did, force=True, enforce_limit=False)
                 total_bytes = int(cand_snap["total_bytes"])
-                max_bytes = int(self.config["max_bytes"])
-                reserve_bytes = int(self.config["reserve_bytes"])
+                max_bytes = int(dev["max_bytes"])
+                reserve_bytes = int(dev["reserve_bytes"])
                 usable = _usable_bytes(max_bytes, reserve_bytes)
 
                 if total_bytes > usable and not force:
@@ -855,94 +1166,270 @@ class Library:
                         reserve_bytes=reserve_bytes,
                     )
                 if total_bytes <= max_bytes:
-                    self.snapshot = cand_snap
-                    self.last_scan = time.monotonic()
+                    self._snapshots[did] = cand_snap
+                    self._last_scans[did] = time.monotonic()
                 else:
-                    # Forced selection over max_bytes: keep saved config, clear cached manifest snapshot
-                    self.snapshot = None
-                    self.last_scan = 0.0
+                    self._snapshots.pop(did, None)
+                    self._last_scans[did] = 0.0
                 self._save_config()
             except Exception:
-                self.config = prev_config
-                self.snapshot = prev_snapshot
-                self.entries = prev_entries
-                self.hashes = prev_hashes
-                self.last_scan = prev_last_scan
+                if had_selected_key:
+                    dev["selected_paths"] = prev_selected
+                else:
+                    dev.pop("selected_paths", None)
+                if prev_snapshot is not None:
+                    self._snapshots[did] = prev_snapshot
+                else:
+                    self._snapshots.pop(did, None)
+                if prev_entries is not None:
+                    self._entries[did] = prev_entries
+                else:
+                    self._entries.pop(did, None)
+                if prev_last_scan is not None:
+                    self._last_scans[did] = prev_last_scan
+                else:
+                    self._last_scans.pop(did, None)
+                self._sync_default_mirrors()
                 raise
 
             warning = None
-            if cand_snap["total_bytes"] > _usable_bytes(int(self.config["max_bytes"]), int(self.config["reserve_bytes"])):
+            if cand_snap["total_bytes"] > _usable_bytes(int(dev["max_bytes"]), int(dev["reserve_bytes"])):
                 warning = "Selection exceeds recommended usable capacity (including safety reserve)"
 
-            res = self.overview()
+            res = self.overview(device_id=did)
             res["warning"] = warning
             res["selected_files"] = len(cand_snap["files"])
             res["selected_bytes"] = int(cand_snap["total_bytes"])
             return res
 
-    def update_settings(self, payload: dict) -> dict:
+    def update_settings(self, payload: dict, device_id: str | None = None) -> dict:
         with self.lock:
-            new_cfg = dict(self.config)
+            self._maybe_reload_config()
+            req_dev = device_id or payload.get("device_id") or payload.get("device")
+            did, dev = self._resolve_device(str(req_dev) if req_dev is not None else None)
+
+            new_lib_name = self.config.get("library_name", "LibrarySync")
             if "library_name" in payload and payload["library_name"] is not None:
                 name = str(payload["library_name"]).strip()
                 if not name or len(name) > 80:
                     raise ValueError("library_name must be 1-80 characters")
-                new_cfg["library_name"] = name
+                new_lib_name = name
 
+            new_dev = dict(dev)
             if "preset" in payload and payload["preset"] is not None:
                 preset_id = str(payload["preset"]).strip()
                 if preset_id not in DEVICE_PRESETS:
                     raise ValueError(f"Unknown device preset: {preset_id}")
-                new_cfg["preset"] = preset_id
+                new_dev["preset"] = preset_id
                 if preset_id != "custom" and "max_bytes" not in payload and "reserve_bytes" not in payload:
                     p = DEVICE_PRESETS[preset_id]
-                    new_cfg["max_bytes"] = int(p["max_bytes"])
-                    new_cfg["reserve_bytes"] = int(p["reserve_bytes"])
-                    if "device_name" not in payload:
-                        new_cfg["device_name"] = str(p["device_name"])
+                    new_dev["max_bytes"] = int(p["max_bytes"])
+                    new_dev["reserve_bytes"] = int(p["reserve_bytes"])
+                    if "device_name" not in payload and "name" not in payload:
+                        new_dev["name"] = str(p["device_name"])
 
-            if "device_name" in payload and payload["device_name"] is not None:
-                dname = str(payload["device_name"]).strip()
+            raw_dname = payload.get("device_name") if "device_name" in payload else payload.get("name")
+            if raw_dname is not None:
+                dname = str(raw_dname).strip()
                 if not dname or len(dname) > 80:
                     raise ValueError("device_name must be 1-80 characters")
-                new_cfg["device_name"] = dname
+                new_dev["name"] = dname
 
             if "max_bytes" in payload and payload["max_bytes"] is not None:
                 max_b = int(payload["max_bytes"])
                 if max_b < 64 * 1024 * 1024 or max_b > 2048 * GiB:
                     raise ValueError("max_bytes out of valid range")
-                new_cfg["max_bytes"] = max_b
+                new_dev["max_bytes"] = max_b
 
             if "reserve_bytes" in payload and payload["reserve_bytes"] is not None:
                 res_b = int(payload["reserve_bytes"])
-                if res_b < 0 or res_b >= int(new_cfg["max_bytes"]):
+                if res_b < 0 or res_b >= int(new_dev["max_bytes"]):
                     raise ValueError("reserve_bytes must be >= 0 and less than max_bytes")
-                new_cfg["reserve_bytes"] = res_b
+                new_dev["reserve_bytes"] = res_b
 
             if "parallel_downloads" in payload and payload["parallel_downloads"] is not None:
                 par = int(payload["parallel_downloads"])
                 if par < 1 or par > 8:
                     raise ValueError("parallel_downloads must be between 1 and 8")
-                new_cfg["parallel_downloads"] = par
+                new_dev["parallel_downloads"] = par
 
             new_token: str | None = None
             if payload.get("rotate_token"):
-                new_token = secrets.token_hex(32)
-                new_cfg["token"] = new_token
+                new_token = self._generate_unique_token()
+                self.config["token"] = new_token
 
-            self.config = new_cfg
-            self.snapshot = None
-            self.last_scan = 0.0
+            self.config["library_name"] = new_lib_name
+            self.config["devices"][did] = new_dev
+            self._snapshots.pop(did, None)
+            self._last_scans[did] = 0.0
             self._save_config()
-            out = self.overview()
+            out = self.overview(device_id=did)
             if new_token is not None:
                 out["new_token"] = new_token
             return out
 
-    def record_manifest(self, client_ip: str, snap: dict) -> None:
+    def _generate_unique_token(self) -> str:
+        used = {str(self.config.get("token") or "")}
+        for dev in self.config.get("devices", {}).values():
+            if isinstance(dev.get("token"), str) and dev["token"]:
+                used.add(dev["token"])
+        while True:
+            cand = secrets.token_hex(32)
+            if cand not in used:
+                return cand
+
+    def _device_summary(self, did: str, dev: dict) -> dict:
+        json_mode, select_all, selected_list = self._parse_selection(did)
+        legacy_selected = set() if json_mode else self._legacy_symlink_selected()
+        sel_files = sel_bytes = 0
+        if self.canonical.is_dir():
+            _, _, sel_files, sel_bytes = self._dir_stats(
+                self.canonical, "", frozenset(),
+                json_mode, select_all, selected_list, legacy_selected,
+            )
+        max_b = int(dev["max_bytes"])
+        res_b = int(dev["reserve_bytes"])
+        usable_b = _usable_bytes(max_b, res_b)
+        tx = self.transfer_summary(device_id=did, sanitize=False)
+        return {
+            "id": did,
+            "name": str(dev["name"]),
+            "preset": str(dev["preset"]),
+            "max_bytes": max_b,
+            "reserve_bytes": res_b,
+            "usable_bytes": usable_b,
+            "parallel_downloads": int(dev.get("parallel_downloads") or 4),
+            "selected_files": sel_files,
+            "selected_bytes": sel_bytes,
+            "is_default": did == self.default_device_id,
+            "has_device_token": bool(dev.get("token")),
+            "active_transfer": bool(tx.get("active")),
+            "transfer": tx,
+            "sidecars_count": len(self.list_sidecars(device_id=did)),
+            "created_at": str(dev.get("created_at") or ""),
+        }
+
+    def list_devices(self) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            items = [
+                self._device_summary(did, dev)
+                for did, dev in self.config["devices"].items()
+            ]
+            return {
+                "ok": True,
+                "default_device_id": self.default_device_id,
+                "devices": items,
+            }
+
+    def create_device(self, payload: dict) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            raw_name = payload.get("name") or payload.get("device_name") or ""
+            name = str(raw_name).strip()
+            if not name or len(name) > 80:
+                raise ValueError("Device name must be 1-80 characters")
+
+            preset_id = str(payload.get("preset") or "custom").strip()
+            if preset_id not in DEVICE_PRESETS:
+                raise ValueError(f"Unknown device preset: {preset_id}")
+            preset_cfg = DEVICE_PRESETS[preset_id]
+
+            max_b = int(payload["max_bytes"]) if payload.get("max_bytes") is not None else int(preset_cfg["max_bytes"])
+            if max_b < 64 * 1024 * 1024 or max_b > 2048 * GiB:
+                raise ValueError("max_bytes out of valid range")
+
+            res_b = int(payload["reserve_bytes"]) if payload.get("reserve_bytes") is not None else int(preset_cfg["reserve_bytes"])
+            if res_b < 0 or res_b >= max_b:
+                raise ValueError("reserve_bytes must be >= 0 and less than max_bytes")
+
+            par = int(payload["parallel_downloads"]) if payload.get("parallel_downloads") is not None else 4
+            if par < 1 or par > 8:
+                raise ValueError("parallel_downloads must be between 1 and 8")
+
+            copy_from = payload.get("copy_selection_from")
+            if copy_from:
+                src_id, src_dev = self._resolve_device(str(copy_from))
+                if self._uses_json_selection(src_id):
+                    src_sel = src_dev.get("selected_paths")
+                    selected_paths: list[str] | None = list(src_sel) if isinstance(src_sel, list) else src_sel
+                else:
+                    selected_paths = sorted(self._legacy_symlink_selected())
+            else:
+                selected_paths = []
+
+            existing_ids = set(self.config["devices"].keys())
+            new_id = _slugify_device_id(name, existing_ids)
+            new_tok = self._generate_unique_token()
+            new_dev = {
+                "id": new_id,
+                "name": name,
+                "preset": preset_id,
+                "max_bytes": max_b,
+                "reserve_bytes": res_b,
+                "parallel_downloads": par,
+                "selected_paths": selected_paths,
+                "token": new_tok,
+                "created_at": _utc_now_iso(),
+            }
+            self.config["devices"][new_id] = new_dev
+            self.transfer_state.setdefault("devices", {})[new_id] = {"active_streams": {}, "active_file": None}
+            self._save_config()
+            self._save_state()
+
+            summary = self._device_summary(new_id, new_dev)
+            return {
+                "ok": True,
+                "device": summary,
+                "token": new_tok,
+                "devices": self.list_devices()["devices"],
+            }
+
+    def delete_device(self, device_id: str) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did = (device_id or "").strip()
+            if not did:
+                raise ValueError("Missing device_id")
+            if did not in self.config["devices"]:
+                raise UnknownDeviceError(f"Unknown device: {did}")
+            if did == self.default_device_id:
+                raise ValueError("Cannot delete the default device")
+            if len(self.config["devices"]) <= 1:
+                raise DeviceConflictError("Cannot delete the last remaining device")
+
+            del self.config["devices"][did]
+            self._snapshots.pop(did, None)
+            self._entries.pop(did, None)
+            self._last_scans.pop(did, None)
+            if isinstance(self.transfer_state.get("devices"), dict):
+                self.transfer_state["devices"].pop(did, None)
+            self._save_config()
+            self._save_state()
+            return {
+                "ok": True,
+                "deleted": did,
+                "default_device_id": self.default_device_id,
+                "devices": self.list_devices()["devices"],
+            }
+
+    def rotate_device_token(self, device_id: str) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did, dev = self._resolve_device(device_id)
+            new_tok = self._generate_unique_token()
+            dev["token"] = new_tok
+            self._save_config()
+            return {
+                "ok": True,
+                "device_id": did,
+                "token": new_tok,
+            }
+
+    def record_manifest(self, client_ip: str, snap: dict, device_id: str | None = None) -> None:
         now = time.time()
         with self.lock:
-            st = self.transfer_state
+            st = self._device_tx(device_id)
             total_files = len(snap["files"])
             prev_served = len(st.get("served_digests") or [])
             same_snap = st.get("snapshot_id") == snap["snapshot_id"]
@@ -962,10 +1449,18 @@ class Library:
             st["last_activity_at"] = now
             self._save_state()
 
-    def record_file_start(self, client_ip: str, stream_id: str, digest: str, path: str, size: int) -> None:
+    def record_file_start(
+        self,
+        client_ip: str,
+        stream_id: str,
+        digest: str,
+        path: str,
+        size: int,
+        device_id: str | None = None,
+    ) -> None:
         now = time.time()
         with self.lock:
-            st = self.transfer_state
+            st = self._device_tx(device_id)
             if not st.get("session_started_at"):
                 st["session_started_at"] = now
             streams = st.setdefault("active_streams", {})
@@ -980,10 +1475,21 @@ class Library:
             st["last_activity_at"] = now
             self._save_state()
 
-    def record_file_done(self, client_ip: str, stream_id: str, digest: str, path: str, size: int, sent_bytes: int, completed_full: bool) -> None:
+    def record_file_done(
+        self,
+        client_ip: str,
+        stream_id: str,
+        digest: str,
+        path: str,
+        size: int,
+        sent_bytes: int,
+        completed_full: bool,
+        device_id: str | None = None,
+    ) -> None:
         now = time.time()
         with self.lock:
-            st = self.transfer_state
+            did = self._resolve_device_id(device_id)
+            st = self._device_tx(did)
             streams = st.setdefault("active_streams", {})
             streams.pop(stream_id, None)
             st["bytes_sent"] = int(st.get("bytes_sent") or 0) + max(0, sent_bytes)
@@ -992,8 +1498,9 @@ class Library:
                 if digest not in served:
                     served.append(digest)
                 st["served_digests"] = served
-                if self.entries:
-                    st["served_bytes"] = sum(self.entries[d]["size"] for d in served if d in self.entries)
+                dev_entries = self._entries.get(did) or {}
+                if dev_entries:
+                    st["served_bytes"] = sum(dev_entries[d]["size"] for d in served if d in dev_entries)
                 else:
                     st["served_bytes"] = int(st.get("served_bytes") or 0) + size
                 st["last_file"] = path
@@ -1006,10 +1513,10 @@ class Library:
             st["last_activity_at"] = now
             self._save_state()
 
-    def record_client_status(self, client_ip: str, payload: dict) -> None:
+    def record_client_status(self, client_ip: str, payload: dict, device_id: str | None = None) -> None:
         now = time.time()
         with self.lock:
-            st = self.transfer_state
+            st = self._device_tx(device_id)
             st["client_ip"] = client_ip
             st["last_activity_at"] = now
             st["client_report"] = {
@@ -1025,9 +1532,16 @@ class Library:
             }
             self._save_state()
 
-    def transfer_summary(self, snap: dict | None = None, *, sanitize: bool = False) -> dict:
+    def transfer_summary(
+        self,
+        snap: dict | None = None,
+        *,
+        device_id: str | None = None,
+        sanitize: bool = False,
+    ) -> dict:
         with self.lock:
-            st = self.transfer_state
+            did = self._resolve_device_id(device_id)
+            st = self._device_tx(did)
             now = time.time()
             if snap is not None:
                 total_files = len(snap["files"])
@@ -1123,9 +1637,11 @@ class Library:
                 out["client_report"] = client_report
             return out
 
-    def overview(self) -> dict:
+    def overview(self, device_id: str | None = None) -> dict:
         with self.lock:
-            json_mode, select_all, selected_list = self._parse_selection()
+            self._maybe_reload_config()
+            did, dev = self._resolve_device(device_id)
+            json_mode, select_all, selected_list = self._parse_selection(did)
             legacy_selected = set() if json_mode else self._legacy_symlink_selected()
 
             total_files = total_bytes = sel_files = sel_bytes = 0
@@ -1136,30 +1652,33 @@ class Library:
                 )
 
             try:
-                snap = self.manifest(force=False, enforce_limit=False)
+                snap = self.manifest(device_id=did, force=False, enforce_limit=False)
             except ValueError:
                 snap = None
 
-            max_bytes = int(self.config["max_bytes"])
-            reserve_bytes = int(self.config["reserve_bytes"])
+            max_bytes = int(dev["max_bytes"])
+            reserve_bytes = int(dev["reserve_bytes"])
             usable_bytes = _usable_bytes(max_bytes, reserve_bytes)
-            sidecars = self.list_sidecars()
+            sidecars = self.list_sidecars(device_id=did)
 
             return {
                 "ok": True,
                 "version": __version__,
+                "device_id": did,
+                "is_default": did == self.default_device_id,
+                "has_device_token": bool(dev.get("token")),
                 "library_name": self.config.get("library_name", "LibrarySync"),
-                "device_name": self.config.get("device_name", "E-Reader"),
-                "preset": self.config.get("preset", "custom"),
+                "device_name": str(dev["name"]),
+                "preset": str(dev["preset"]),
                 "presets": DEVICE_PRESETS,
                 "library_dir": str(self.canonical),
                 "max_bytes": max_bytes,
                 "reserve_bytes": reserve_bytes,
                 "usable_bytes": usable_bytes,
-                "parallel_downloads": int(self.config.get("parallel_downloads") or 4),
+                "parallel_downloads": int(dev.get("parallel_downloads") or 4),
                 "selection_mode": "json" if json_mode else "symlink",
                 "selected_all": select_all if json_mode else False,
-                "selected_paths": self.config.get("selected_paths") if json_mode else sorted(legacy_selected),
+                "selected_paths": dev.get("selected_paths") if json_mode else sorted(legacy_selected),
                 "total_library_files": total_files,
                 "total_library_bytes": total_bytes,
                 "selected_files": sel_files,
@@ -1167,14 +1686,15 @@ class Library:
                 "over_usable": sel_bytes > usable_bytes,
                 "over_max": sel_bytes > max_bytes,
                 "sidecars_count": len(sidecars),
-                "transfer": self.transfer_summary(snap, sanitize=False),
+                "transfer": self.transfer_summary(snap, device_id=did, sanitize=False),
             }
 
     def health_payload(self) -> dict:
         with self.lock:
+            self._maybe_reload_config()
             snap = None
             try:
-                snap = self.manifest(force=False, enforce_limit=False)
+                snap = self.manifest(device_id=self.default_device_id, force=False, enforce_limit=False)
             except ValueError:
                 snap = None
             selected_files = len(snap["files"]) if snap else 0
@@ -1184,33 +1704,50 @@ class Library:
                 "status": "ok",
                 "library_name": self.config.get("library_name", "LibrarySync"),
                 "version": __version__,
+                "devices_count": len(self.config.get("devices", {})),
                 "selected_files": selected_files,
                 "selected_bytes": selected_bytes,
-                "transfer": self.transfer_summary(snap, sanitize=True),
+                "transfer": self.transfer_summary(snap, device_id=self.default_device_id, sanitize=True),
             }
 
-    def pairing_info(self, request_host: str | None = None) -> dict:
-        urls = resolve_urls(self.config, request_host=request_host)
-        parallel = int(self.config.get("parallel_downloads") or 4)
-        token = self.config["token"]
-        return {
-            "ok": True,
-            "urls": urls,
-            "pairing_code": build_pairing_code(urls, token, parallel=parallel),
-            "client_config": {
-                "version": 1,
-                "library_id": self.config["library_id"],
-                "base_urls": urls,
-                "token": token,
-                "max_bytes": int(self.config["max_bytes"]),
-                "reserve_bytes": int(self.config["reserve_bytes"]),
-                "parallel_downloads": max(1, min(4, parallel)),
-            },
-        }
+    def pairing_info(self, request_host: str | None = None, device_id: str | None = None) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did, dev = self._resolve_device(device_id)
+            urls = resolve_urls(self.config, request_host=request_host)
+            parallel = int(dev.get("parallel_downloads") or 4)
+            dev_tok = dev.get("token")
+            if isinstance(dev_tok, str) and dev_tok:
+                token = dev_tok
+                scope = "device_sync_only"
+            else:
+                token = str(self.config["token"])
+                scope = "master"
+            lib_id = self._device_library_id(did)
+            return {
+                "ok": True,
+                "device_id": did,
+                "device_name": str(dev["name"]),
+                "scope": scope,
+                "urls": urls,
+                "pairing_code": build_pairing_code(urls, token, parallel=parallel),
+                "client_config": {
+                    "version": 1,
+                    "library_id": lib_id,
+                    "base_urls": urls,
+                    "token": token,
+                    "max_bytes": int(dev["max_bytes"]),
+                    "reserve_bytes": int(dev["reserve_bytes"]),
+                    "parallel_downloads": max(1, min(4, parallel)),
+                },
+            }
 
-    def backup_sidecars(self, body, length: int) -> dict:
-        self.sidecars_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, name = tempfile.mkstemp(prefix=".incoming-", dir=self.sidecars_dir)
+    def backup_sidecars(self, body, length: int, device_id: str | None = None) -> dict:
+        with self.lock:
+            did = self._resolve_device_id(device_id)
+            target_dir = self._sidecars_dir_for(did)
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, name = tempfile.mkstemp(prefix=".incoming-", dir=target_dir)
         temp = Path(name)
         try:
             with os.fdopen(fd, "wb") as out:
@@ -1240,23 +1777,25 @@ class Library:
                         if count > 10000 or total > SIDECAR_LIMIT:
                             raise ValueError("Sidecar backup exceeds size or file count limit")
             if not count:
-                return {"ok": True, "stored": False, "files": 0, "sha256": digest.hexdigest()}
+                return {"ok": True, "device_id": did, "stored": False, "files": 0, "sha256": digest.hexdigest()}
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-            target = self.sidecars_dir / f"sidecars-{stamp}-{time.time_ns()}.tar"
+            target = target_dir / f"sidecars-{stamp}-{time.time_ns()}.tar"
             os.chmod(temp, 0o600)
             os.replace(temp, target)
 
-            all_archives = self._sidecar_files()
+            all_archives = self._sidecar_files(did)
             for old in all_archives[20:]:
                 old.unlink(missing_ok=True)
 
             with self.lock:
-                self.transfer_state["last_sidecar_at"] = time.time()
-                self.transfer_state["last_sidecar_files"] = count
+                st = self._device_tx(did)
+                st["last_sidecar_at"] = time.time()
+                st["last_sidecar_files"] = count
                 self._save_state()
 
             return {
                 "ok": True,
+                "device_id": did,
                 "stored": True,
                 "files": count,
                 "name": target.name,
@@ -1265,19 +1804,23 @@ class Library:
         finally:
             temp.unlink(missing_ok=True)
 
-    def _sidecar_files(self) -> list[Path]:
-        if not self.sidecars_dir.is_dir():
+    def _sidecar_files(self, device_id: str | None = None) -> list[Path]:
+        target_dir = self._sidecars_dir_for(device_id)
+        if not target_dir.is_dir():
             return []
         files = [
-            p for p in self.sidecars_dir.iterdir()
+            p for p in target_dir.iterdir()
             if p.is_file() and (p.name.startswith("sidecars-") or p.name.startswith("kindle-sidecars-")) and p.suffix == ".tar"
         ]
         files.sort(key=lambda p: p.name, reverse=True)
         return files
 
-    def list_sidecars(self) -> list[dict]:
+    def list_sidecars(self, device_id: str | None = None) -> list[dict]:
+        with self.lock:
+            did = self._resolve_device_id(device_id)
+            files = self._sidecar_files(did)
         out: list[dict] = []
-        for p in self._sidecar_files():
+        for p in files:
             try:
                 st = p.stat()
                 out.append({
@@ -1289,11 +1832,13 @@ class Library:
                 continue
         return out
 
-    def resolve_sidecar(self, name: str) -> Path:
+    def resolve_sidecar(self, name: str, device_id: str | None = None) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9._-]+\.tar", name):
             raise ValueError("Invalid sidecar archive name")
-        target = (self.sidecars_dir / name).resolve(strict=True)
-        if not target.is_relative_to(self.sidecars_dir) or not target.is_file():
+        with self.lock:
+            target_dir = self._sidecars_dir_for(device_id)
+        target = (target_dir / name).resolve(strict=True)
+        if not target.is_relative_to(target_dir) or not target.is_file():
             raise ValueError("Sidecar archive not found")
         return target
 
@@ -1310,8 +1855,9 @@ class Library:
             raise ValueError(f"Not a directory: {norm}")
         return norm, phys
 
-    def create_folder(self, rel_dir: str, name: str) -> dict:
+    def create_folder(self, rel_dir: str, name: str, *, device_id: str | None = None) -> dict:
         with self.lock:
+            did = self._resolve_device_id(device_id)
             norm_parent, parent_phys = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(name)
             dest = parent_phys / clean_name
@@ -1319,12 +1865,16 @@ class Library:
                 raise ValueError(f"Already exists: {clean_name}")
             dest.mkdir(parents=False, exist_ok=False)
             rel_new = f"{norm_parent}/{clean_name}" if norm_parent else clean_name
+            self._snapshots.clear()
+            self._last_scans.clear()
             self.snapshot = None
             self.last_scan = 0.0
-            return {"ok": True, "path": rel_new, "overview": self.overview()}
+            return {"ok": True, "path": rel_new, "overview": self.overview(device_id=did)}
 
-    def move_item(self, src_rel: str, dst_dir_rel: str) -> dict:
+    def move_item(self, src_rel: str, dst_dir_rel: str, *, device_id: str | None = None) -> dict:
         with self.lock:
+            self._maybe_reload_config()
+            did = self._resolve_device_id(device_id)
             if not self.canonical.is_dir():
                 raise ValueError("Library directory is unavailable")
             norm_src = normalize_rel_path(src_rel)
@@ -1342,12 +1892,16 @@ class Library:
             if dst_path.exists() or dst_path.is_symlink():
                 raise ValueError(f"Target already exists: {dst_rel}")
 
-            json_mode, select_all, current_list = self._parse_selection()
-            covered_by_ancestor = (
-                json_mode
-                and not select_all
-                and any(norm_src.startswith(sel + "/") for sel in current_list)
-            )
+            # Snapshot pre-move ancestor coverage per device before mutating filesystem
+            per_dev_state: dict[str, tuple[bool, bool, list[str], bool]] = {}
+            for dev_id in self.config["devices"]:
+                jmode, sel_all, cur_list = self._parse_selection(dev_id)
+                covered = (
+                    jmode
+                    and not sel_all
+                    and any(norm_src.startswith(sel + "/") for sel in cur_list)
+                )
+                per_dev_state[dev_id] = (jmode, sel_all, cur_list, covered)
 
             try:
                 src_path.rename(dst_path)
@@ -1368,26 +1922,33 @@ class Library:
             self.hashes = new_hashes
             atomic_json(self.index_path, self.hashes)
 
-            if json_mode and not select_all:
-                rewritten: list[str] = []
-                for entry in current_list:
-                    if entry == norm_src:
-                        rewritten.append(dst_rel)
-                    elif entry.startswith(norm_src + "/"):
-                        rewritten.append(dst_rel + entry[len(norm_src):])
-                    else:
-                        rewritten.append(entry)
-                updated: list[str] = []
-                for entry in rewritten:
-                    updated = self._add_with_collapse(updated, entry)
-                if covered_by_ancestor:
-                    updated = self._add_with_collapse(updated, dst_rel)
-                self.config["selected_paths"] = updated
+            any_updated = False
+            for dev_id, (jmode, sel_all, cur_list, covered) in per_dev_state.items():
+                if jmode and not sel_all:
+                    rewritten: list[str] = []
+                    for entry in cur_list:
+                        if entry == norm_src:
+                            rewritten.append(dst_rel)
+                        elif entry.startswith(norm_src + "/"):
+                            rewritten.append(dst_rel + entry[len(norm_src):])
+                        else:
+                            rewritten.append(entry)
+                    updated: list[str] = []
+                    for entry in rewritten:
+                        updated = self._add_with_collapse(updated, entry)
+                    if covered:
+                        updated = self._add_with_collapse(updated, dst_rel)
+                    self.config["devices"][dev_id]["selected_paths"] = updated
+                    any_updated = True
+
+            if any_updated:
                 self._save_config()
 
+            self._snapshots.clear()
+            self._last_scans.clear()
             self.snapshot = None
             self.last_scan = 0.0
-            return {"ok": True, "src": norm_src, "dst": dst_rel, "overview": self.overview()}
+            return {"ok": True, "src": norm_src, "dst": dst_rel, "overview": self.overview(device_id=did)}
 
     def finalize_uploaded_temp(
         self,
@@ -1398,8 +1959,10 @@ class Library:
         digest: str,
         *,
         auto_sync: bool = False,
+        device_id: str | None = None,
     ) -> dict:
         with self.lock:
+            did = self._resolve_device_id(device_id)
             norm_dir, target_dir = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(filename)
             dest = target_dir / clean_name
@@ -1415,18 +1978,20 @@ class Library:
             rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
             self.hashes[str(phys)] = {"fingerprint": fingerprint(phys), "sha256": digest}
             atomic_json(self.index_path, self.hashes)
+            self._snapshots.clear()
+            self._last_scans.clear()
             self.snapshot = None
             self.last_scan = 0.0
 
             auto_synced = False
             warning = None
             if auto_sync:
-                json_mode, select_all, _ = self._parse_selection()
+                json_mode, select_all, _ = self._parse_selection(did)
                 if json_mode and select_all:
                     auto_synced = True
                 elif json_mode:
                     try:
-                        sel_res = self.update_selection(action="add", path=rel_dest)
+                        sel_res = self.update_selection(device_id=did, action="add", path=rel_dest)
                         auto_synced = True
                         warning = sel_res.get("warning")
                     except QuotaExceededError as exc:
@@ -1434,12 +1999,13 @@ class Library:
 
             return {
                 "ok": True,
+                "device_id": did,
                 "path": rel_dest,
                 "bytes": written,
                 "sha256": digest,
                 "auto_synced": auto_synced,
                 "warning": warning,
-                "overview": self.overview(),
+                "overview": self.overview(device_id=did),
             }
 
     def save_upload_stream(
@@ -1450,11 +2016,13 @@ class Library:
         length: int,
         *,
         auto_sync: bool = False,
+        device_id: str | None = None,
     ) -> dict:
         with self.lock:
+            did = self._resolve_device_id(device_id)
             _, target_dir = self._resolve_dir(rel_dir)
-            _validate_single_name(filename)
-            dest_check = target_dir / _validate_single_name(filename)
+            clean_name = _validate_single_name(filename)
+            dest_check = target_dir / clean_name
             if dest_check.is_symlink() or dest_check.is_dir():
                 raise ValueError("Invalid upload target")
 
@@ -1476,7 +2044,7 @@ class Library:
                 out.flush()
                 os.fsync(out.fileno())
             return self.finalize_uploaded_temp(
-                rel_dir, filename, temp, written, digest.hexdigest(), auto_sync=auto_sync,
+                rel_dir, filename, temp, written, digest.hexdigest(), auto_sync=auto_sync, device_id=did,
             )
         finally:
             temp.unlink(missing_ok=True)
@@ -1513,6 +2081,7 @@ class Library:
         return {"ok": True, "kind": "download", "name": name, "path": rel_path}
 
     def preview_epub_chapter(self, rel_path: str, chapter_idx: int) -> dict:
+        import zipfile
         target = resolve_under_root(self.canonical, rel_path)
         phys = target.resolve(strict=True)
         if not phys.is_file() or phys.suffix.lower() != ".epub":
@@ -1556,299 +2125,6 @@ def _validate_single_name(raw: object) -> str:
     ):
         raise ValueError(f"Invalid name: {raw!r}")
     return cleaned
-
-
-def _resolve_zip_href(base_file: str, href: str) -> str:
-    clean = unquote(href.split("#", 1)[0]).strip()
-    if not clean:
-        return ""
-    base_dir = posixpath.dirname(base_file)
-    joined = posixpath.join(base_dir, clean) if base_dir else clean
-    return posixpath.normpath(joined).lstrip("/")
-
-
-def _extract_html_heading(raw_html: str) -> str:
-    for pattern in (r"<h[1-3][^>]*>(.*?)</h[1-3]>", r"<title[^>]*>(.*?)</title>"):
-        match = re.search(pattern, raw_html, flags=re.IGNORECASE | re.DOTALL)
-        if match:
-            text = re.sub(r"<[^>]+>", " ", match.group(1))
-            text = html.unescape(re.sub(r"\s+", " ", text)).strip()
-            if text:
-                return text[:120]
-    return ""
-
-
-def _parse_epub_book(path: Path) -> dict:
-    title = path.stem
-    author = ""
-    description = ""
-    spine_entries: list[dict[str, str]] = []
-    if not zipfile.is_zipfile(path):
-        return {"title": title, "author": author, "description": description, "spine": spine_entries}
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            names = {info.filename: info for info in zf.infolist() if not info.is_dir()}
-            lower_map = {k.lower(): k for k in names}
-
-            def resolve_member(candidate: str) -> str | None:
-                if candidate in names:
-                    return candidate
-                return lower_map.get(candidate.lower())
-
-            opf_name = None
-            container_key = resolve_member("META-INF/container.xml")
-            if container_key and names[container_key].file_size <= 512 * 1024:
-                try:
-                    croot = ET.fromstring(zf.read(container_key))
-                    for elem in croot.iter():
-                        if elem.tag.rsplit("}", 1)[-1].lower() == "rootfile":
-                            fp = elem.attrib.get("full-path", "").strip()
-                            if fp:
-                                opf_name = resolve_member(posixpath.normpath(unquote(fp)).lstrip("/"))
-                                if opf_name:
-                                    break
-                except ET.ParseError:
-                    opf_name = None
-            if not opf_name:
-                opf_name = next((n for n in sorted(names) if n.lower().endswith(".opf")), None)
-
-            manifest: dict[str, tuple[str, str, str]] = {}
-            spine_idrefs: list[str] = []
-            spine_toc_id = ""
-            nav_path: str | None = None
-            ncx_path: str | None = None
-
-            if opf_name and names[opf_name].file_size <= 2 * 1024 * 1024:
-                root = ET.fromstring(zf.read(opf_name))
-                for elem in root.iter():
-                    tag = elem.tag.rsplit("}", 1)[-1].lower()
-                    if tag == "title" and title == path.stem:
-                        val = (elem.text or "").strip()
-                        if val:
-                            title = val
-                    elif tag == "creator" and not author:
-                        val = (elem.text or "").strip()
-                        if val:
-                            author = val
-                    elif tag == "description" and not description:
-                        val = (elem.text or "").strip()
-                        if val:
-                            description = re.sub(r"<[^>]+>", " ", val)
-                            description = re.sub(r"\s+", " ", description).strip()[:600]
-                    elif tag == "item":
-                        item_id = elem.attrib.get("id", "").strip()
-                        href = elem.attrib.get("href", "").strip()
-                        mtype = elem.attrib.get("media-type", "").strip().lower()
-                        props = elem.attrib.get("properties", "").strip().lower()
-                        if item_id and href:
-                            resolved = resolve_member(_resolve_zip_href(opf_name, href))
-                            if resolved:
-                                manifest[item_id] = (resolved, mtype, props)
-                                if "nav" in props.split() and not nav_path:
-                                    nav_path = resolved
-                                if mtype == "application/x-dtbncx+xml" and not ncx_path:
-                                    ncx_path = resolved
-                    elif tag == "spine":
-                        spine_toc_id = elem.attrib.get("toc", "").strip()
-                    elif tag == "itemref":
-                        idref = elem.attrib.get("idref", "").strip()
-                        if idref:
-                            spine_idrefs.append(idref)
-
-            if spine_toc_id and spine_toc_id in manifest:
-                ncx_path = manifest[spine_toc_id][0]
-            if not ncx_path:
-                ncx_path = next((n for n in sorted(names) if n.lower().endswith(".ncx")), None)
-
-            toc_titles: dict[str, str] = {}
-            if nav_path and names[nav_path].file_size <= 1024 * 1024:
-                try:
-                    nav_root = ET.fromstring(zf.read(nav_path))
-                    for nav in nav_root.iter():
-                        if nav.tag.rsplit("}", 1)[-1].lower() == "nav":
-                            for a in nav.iter():
-                                if a.tag.rsplit("}", 1)[-1].lower() == "a":
-                                    href = a.attrib.get("href", "")
-                                    label = re.sub(r"\s+", " ", "".join(a.itertext())).strip()
-                                    if href and label:
-                                        target_href = resolve_member(_resolve_zip_href(nav_path, href))
-                                        if target_href and target_href not in toc_titles:
-                                            toc_titles[target_href] = label
-                            if toc_titles:
-                                break
-                except ET.ParseError:
-                    pass
-
-            if not toc_titles and ncx_path and names[ncx_path].file_size <= 1024 * 1024:
-                try:
-                    ncx_root = ET.fromstring(zf.read(ncx_path))
-                    for np_el in ncx_root.iter():
-                        if np_el.tag.rsplit("}", 1)[-1].lower() == "navpoint":
-                            label = ""
-                            src = ""
-                            for child in np_el:
-                                ctag = child.tag.rsplit("}", 1)[-1].lower()
-                                if ctag == "navlabel":
-                                    label = re.sub(r"\s+", " ", "".join(child.itertext())).strip()
-                                elif ctag == "content":
-                                    src = child.attrib.get("src", "").strip()
-                            if label and src:
-                                target_src = resolve_member(_resolve_zip_href(ncx_path, src))
-                                if target_src and target_src not in toc_titles:
-                                    toc_titles[target_src] = label
-                except ET.ParseError:
-                    pass
-
-            ordered_files: list[str] = []
-            seen_files: set[str] = set()
-            for idref in spine_idrefs:
-                entry = manifest.get(idref)
-                if not entry:
-                    continue
-                fpath, mtype, _ = entry
-                suf = PurePosixPath(fpath).suffix.lower()
-                if mtype in ("application/xhtml+xml", "text/html") or suf in (".xhtml", ".html", ".htm"):
-                    if fpath not in seen_files:
-                        seen_files.add(fpath)
-                        ordered_files.append(fpath)
-
-            if not ordered_files:
-                ordered_files = [
-                    n for n in sorted(names, key=natural_sort_key)
-                    if PurePosixPath(n).suffix.lower() in (".xhtml", ".html", ".htm")
-                ]
-
-            for idx, fpath in enumerate(ordered_files):
-                ch_title = toc_titles.get(fpath, "")
-                if not ch_title and names[fpath].file_size <= 512 * 1024:
-                    snippet = zf.read(fpath)[:16384].decode("utf-8", errors="replace")
-                    ch_title = _extract_html_heading(snippet)
-                if not ch_title:
-                    ch_title = PurePosixPath(fpath).stem or f"Chapter {idx + 1}"
-                spine_entries.append({"href": fpath, "title": ch_title})
-    except Exception:
-        pass
-    return {"title": title, "author": author, "description": description, "spine": spine_entries}
-
-
-def _extract_epub_preview(path: Path) -> dict:
-    parsed = _parse_epub_book(path)
-    chapters = [c["title"] for c in parsed["spine"]]
-    return {
-        "title": parsed["title"],
-        "author": parsed["author"],
-        "description": parsed["description"],
-        "chapter_count": len(chapters),
-        "chapters": chapters,
-    }
-
-
-_ALLOWED_EPUB_TAGS = frozenset({
-    "h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "span", "br", "hr",
-    "em", "i", "strong", "b", "u", "s", "blockquote", "pre", "code",
-    "ul", "ol", "li", "dl", "dt", "dd", "a", "figure", "figcaption", "sup", "sub",
-})
-_VOID_EPUB_TAGS = frozenset({"br", "hr"})
-_DROP_SUBTREE_TAGS = frozenset({
-    "script", "style", "head", "title", "iframe", "object", "embed", "link",
-    "svg", "math", "noscript", "template", "form", "textarea", "select", "button",
-})
-_HTML_VOID_TAGS = frozenset({
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
-    "param", "source", "track", "wbr",
-})
-
-
-class _EpubHtmlSanitizer(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.out: list[str] = []
-        self.drop_stack: list[str] = []
-        self.open_tags: list[str] = []
-
-    @staticmethod
-    def _sanitize_href(raw_href: str) -> str | None:
-        href = raw_href.strip()
-        if not href:
-            return None
-        compact = re.sub(r"[\x00-\x20]+", "", href).lower()
-        if compact.startswith(("javascript:", "vbscript:", "data:", "file:")):
-            return None
-        if compact.startswith(("http://", "https://")):
-            return href
-        if "#" in href:
-            frag = re.sub(r"[^A-Za-z0-9_.:-]", "", href.split("#", 1)[1])
-            return f"#{frag}" if frag else "#"
-        return "#"
-
-    def _emit_start(self, tag: str, attrs: list[tuple[str, str | None]], self_closing: bool) -> None:
-        t = tag.lower()
-        if t in _DROP_SUBTREE_TAGS:
-            if not self_closing and t not in _HTML_VOID_TAGS:
-                self.drop_stack.append(t)
-            return
-        if self.drop_stack or t not in _ALLOWED_EPUB_TAGS:
-            return
-
-        safe_attrs: list[str] = []
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        if "id" in attr_map:
-            cid = attr_map["id"].strip()
-            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}", cid):
-                safe_attrs.append(f'id="{html.escape(cid, quote=True)}"')
-
-        if t == "a" and "href" in attr_map:
-            clean_href = self._sanitize_href(attr_map["href"])
-            if clean_href is not None:
-                safe_attrs.append(f'href="{html.escape(clean_href, quote=True)}"')
-                if clean_href.startswith(("http://", "https://")):
-                    safe_attrs.append('target="_blank"')
-                    safe_attrs.append('rel="noopener noreferrer"')
-
-        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
-        self.out.append(f"<{t}{attr_str}>")
-        if t not in _VOID_EPUB_TAGS and not self_closing:
-            self.open_tags.append(t)
-        elif t not in _VOID_EPUB_TAGS and self_closing:
-            self.out.append(f"</{t}>")
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self._emit_start(tag, attrs, self_closing=False)
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self._emit_start(tag, attrs, self_closing=True)
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if self.drop_stack:
-            if t in self.drop_stack:
-                while self.drop_stack:
-                    popped = self.drop_stack.pop()
-                    if popped == t:
-                        break
-            return
-        if t in _ALLOWED_EPUB_TAGS and t not in _VOID_EPUB_TAGS and t in self.open_tags:
-            while self.open_tags:
-                popped = self.open_tags.pop()
-                self.out.append(f"</{popped}>")
-                if popped == t:
-                    break
-
-    def handle_data(self, data: str) -> None:
-        if not self.drop_stack and data:
-            self.out.append(html.escape(data, quote=False))
-
-    def finish(self) -> str:
-        while self.open_tags:
-            self.out.append(f"</{self.open_tags.pop()}>")
-        return "".join(self.out).strip()
-
-
-def _sanitize_epub_html(raw_html: str) -> str:
-    parser = _EpubHtmlSanitizer()
-    parser.feed(raw_html)
-    parser.close()
-    return parser.finish()
 
 
 def _parse_multipart_boundary(content_type: str) -> bytes:
@@ -1997,14 +2273,46 @@ def _extract_multipart_upload(rfile, total_length: int, boundary: bytes, scratch
         raise
 
 
+def _etag_matches(header_val: str | None, etag: str) -> bool:
+    if not header_val:
+        return False
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    for part in header_val.split(","):
+        cand = part.strip()
+        if cand == "*":
+            return True
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target:
+            return True
+    return False
+
+
+def _split_device_v1_path(path: str) -> tuple[str | None, str]:
+    match = re.fullmatch(r"/d/([a-z0-9][a-z0-9_-]{0,47})(/v1/.*|/manifest\.json)", path)
+    if match:
+        return match.group(1), match.group(2)
+    return None, path
+
+
 class FastHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
 
 
+_ThreadingHTTPServer = FastHTTPServer
+
+
 def make_handler(library: Library):
-    web_ui_html = load_web_ui_html()
+    web_ui_bytes = load_frontend_bytes("index.html")
+    static_cache: dict[str, tuple[bytes, str, str]] = {}
+    for fname, ctype in _STATIC_WHITELIST.items():
+        raw_bytes = load_frontend_bytes(fname)
+        etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
+        static_cache[fname] = (raw_bytes, ctype, etag)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2015,42 +2323,89 @@ def make_handler(library: Library):
                 return
             super().log_message(format, *args)
 
-        def authorized(self) -> bool:
-            supplied = self.headers.get("Authorization", "")
-            expected = "Bearer " + library.config["token"]
-            return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+        def _wants_gzip(self) -> bool:
+            raw = self.headers.get("Accept-Encoding", "")
+            for part in raw.lower().split(","):
+                tok = part.strip()
+                if tok == "gzip" or tok.startswith("gzip;"):
+                    if "q=0" in tok and not re.search(r"q=0\.[1-9]", tok):
+                        return False
+                    return True
+            return False
 
-        def send_bytes(self, code: int, content_type: str, body: bytes, *, extra_headers: dict[str, str] | None = None) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(body)
+        def send_not_modified(self, etag: str, *, extra_headers: dict[str, str] | None = None) -> None:
+            try:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
-        def json_response(self, code: int, data: dict) -> None:
+        def send_bytes(
+            self,
+            code: int,
+            content_type: str,
+            body: bytes,
+            *,
+            extra_headers: dict[str, str] | None = None,
+            compress: bool = False,
+        ) -> None:
+            out_body = body
+            is_gzip = False
+            if compress and len(out_body) >= _GZIP_MIN_BYTES and self._wants_gzip():
+                out_body = gzip.compress(out_body, compresslevel=6)
+                is_gzip = True
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(out_body)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if is_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(out_body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def json_response(
+            self,
+            code: int,
+            data: dict,
+            *,
+            extra_headers: dict[str, str] | None = None,
+            compress: bool = False,
+        ) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            hdrs = {"Cache-Control": "no-store"}
+            if extra_headers:
+                hdrs.update(extra_headers)
             self.send_bytes(
                 code,
                 "application/json; charset=utf-8",
                 body,
-                extra_headers={"Cache-Control": "no-store"},
+                extra_headers=hdrs,
+                compress=compress,
             )
 
-        def html_response(self, code: int, html_text: str) -> None:
-            body = html_text.encode("utf-8")
+        def html_response(self, code: int, html_bytes: bytes) -> None:
             self.send_bytes(
                 code,
                 "text/html; charset=utf-8",
-                body,
+                html_bytes,
                 extra_headers={
                     "Cache-Control": "no-store",
                     "Referrer-Policy": "no-referrer",
                 },
+                compress=True,
             )
 
         def read_json_body(self) -> dict:
@@ -2066,6 +2421,41 @@ def make_handler(library: Library):
                 raise ValueError("JSON body must be an object")
             return data
 
+        def _require_auth(self) -> tuple[str, str | None] | None:
+            auth = library.authenticate_bearer(self.headers.get("Authorization"))
+            if auth is None:
+                self.json_response(401, {"error": "Authentication required"})
+                return None
+            return auth
+
+        def _require_admin(self) -> bool:
+            auth = self._require_auth()
+            if auth is None:
+                return False
+            if auth[0] != "master":
+                self.json_response(403, {"ok": False, "error": "Device sync token cannot access Web UI admin routes"})
+                return False
+            return True
+
+        def _resolve_v1_device(
+            self,
+            auth: tuple[str, str | None],
+            path_dev: str | None,
+            qs: dict[str, list[str]],
+        ) -> str | None:
+            q_dev = (qs.get("device") or [None])[0]
+            if path_dev and q_dev and path_dev != q_dev:
+                self.json_response(400, {"error": "Conflicting device parameters"})
+                return None
+            requested = path_dev or q_dev
+            auth_kind, auth_dev = auth
+            if auth_kind == "device":
+                if requested and requested != auth_dev:
+                    self.json_response(403, {"ok": False, "error": "Device token cannot access another device"})
+                    return None
+                return auth_dev
+            return requested or library.default_device_id
+
         def stream_file(
             self,
             phys: Path,
@@ -2077,6 +2467,7 @@ def make_handler(library: Library):
             track_digest: str | None = None,
             track_path: str | None = None,
             expected_fp: list[int] | None = None,
+            device_id: str | None = None,
         ) -> None:
             start = 0
             end = max(0, size - 1)
@@ -2084,10 +2475,13 @@ def make_handler(library: Library):
             if requested:
                 match = re.fullmatch(r"bytes=(\d+)-(\d*)", requested.strip())
                 if not match or size == 0 or int(match[1]) >= size or (match[2] and int(match[2]) < int(match[1])):
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    try:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     return
                 start = int(match[1])
                 end = min(int(match[2]), size - 1) if match[2] else size - 1
@@ -2096,18 +2490,21 @@ def make_handler(library: Library):
             with phys.open("rb") as source:
                 if expected_fp is not None and fingerprint(phys) != expected_fp:
                     raise ValueError("File changed during transfer")
-                self.send_response(206 if (requested and size > 0) else 200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(length))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                if etag:
-                    self.send_header("ETag", etag)
-                if disposition:
-                    self.send_header("Content-Disposition", disposition)
-                if requested and size > 0:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                self.end_headers()
+                try:
+                    self.send_response(206 if (requested and size > 0) else 200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    if etag:
+                        self.send_header("ETag", etag)
+                    if disposition:
+                        self.send_header("Content-Disposition", disposition)
+                    if requested and size > 0:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
                 if self.command == "HEAD" or length == 0:
                     return
@@ -2115,7 +2512,9 @@ def make_handler(library: Library):
                 stream_id = secrets.token_hex(8)
                 sent = 0
                 if track_digest and track_path:
-                    library.record_file_start(self.client_address[0], stream_id, track_digest, track_path, size)
+                    library.record_file_start(
+                        self.client_address[0], stream_id, track_digest, track_path, size, device_id=device_id,
+                    )
                 try:
                     source.seek(start)
                     remaining = length
@@ -2126,11 +2525,20 @@ def make_handler(library: Library):
                         self.wfile.write(block)
                         sent += len(block)
                         remaining -= len(block)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 finally:
                     if track_digest and track_path:
                         completed_full = (sent == length) and (end == max(0, size - 1))
                         library.record_file_done(
-                            self.client_address[0], stream_id, track_digest, track_path, size, sent, completed_full,
+                            self.client_address[0],
+                            stream_id,
+                            track_digest,
+                            track_path,
+                            size,
+                            sent,
+                            completed_full,
+                            device_id=device_id,
                         )
 
         def do_HEAD(self) -> None:
@@ -2142,33 +2550,158 @@ def make_handler(library: Library):
 
             # Public endpoints (no auth, zero secrets)
             if path in ("/", "/ui") and not route.query:
-                self.html_response(200, web_ui_html)
+                self.html_response(200, web_ui_bytes)
+                return
+            if path.startswith("/static/") and not route.query:
+                fname = path[len("/static/"):]
+                asset = static_cache.get(fname)
+                if asset is None:
+                    self.json_response(404, {"error": "Not found"})
+                    return
+                raw_bytes, ctype, etag = asset
+                if _etag_matches(self.headers.get("If-None-Match"), etag):
+                    self.send_not_modified(etag, extra_headers={"Cache-Control": "public, max-age=3600"})
+                    return
+                self.send_bytes(
+                    200,
+                    ctype,
+                    raw_bytes,
+                    extra_headers={
+                        "ETag": etag,
+                        "Cache-Control": "public, max-age=3600",
+                    },
+                    compress=True,
+                )
                 return
             if path == "/health" and not route.query:
                 self.json_response(200, library.health_payload())
                 return
 
-            if not self.authorized():
-                self.json_response(401, {"error": "Authentication required"})
+            auth = self._require_auth()
+            if auth is None:
                 return
 
             qs = parse_qs(route.query, keep_blank_values=True)
-            try:
-                if path in ("/v1/manifest", "/manifest.json"):
-                    if route.query:
-                        self.json_response(400, {"error": "Query parameters are not allowed"})
-                        return
-                    snap = library.manifest()
-                    if self.command != "HEAD":
-                        library.record_manifest(self.client_address[0], snap)
-                    self.json_response(200, snap)
+            path_dev, v1_path = _split_device_v1_path(path)
 
-                elif re.fullmatch(r"/v1/files/[0-9a-f]{64}", path):
-                    if route.query:
+            try:
+                if path.startswith("/api/ui/"):
+                    if auth[0] != "master":
+                        self.json_response(403, {"ok": False, "error": "Device sync token cannot access Web UI admin routes"})
+                        return
+                    dev_param = (qs.get("device") or [None])[0]
+
+                    if path == "/api/ui/devices":
+                        self.json_response(200, library.list_devices(), compress=True)
+                    elif path == "/api/ui/overview":
+                        self.json_response(200, library.overview(device_id=dev_param), compress=True)
+                    elif path == "/api/ui/browse":
+                        rel = (qs.get("path") or [""])[0]
+                        self.json_response(200, library.browse(rel, device_id=dev_param), compress=True)
+                    elif path == "/api/ui/cover":
+                        rel = (qs.get("path") or [""])[0]
+                        body, mime, etag = library.covers.get_cover(rel)
+                        if _etag_matches(self.headers.get("If-None-Match"), etag):
+                            self.send_not_modified(etag, extra_headers={"Cache-Control": "private, max-age=86400"})
+                            return
+                        self.send_bytes(
+                            200,
+                            mime,
+                            body,
+                            extra_headers={
+                                "ETag": etag,
+                                "Cache-Control": "private, max-age=86400",
+                            },
+                        )
+                    elif path == "/api/ui/file":
+                        rel = (qs.get("path") or [""])[0]
+                        download = (qs.get("download") or ["0"])[0] == "1"
+                        target = resolve_under_root(library.canonical, rel)
+                        phys = target.resolve(strict=True)
+                        if not phys.is_file():
+                            self.json_response(404, {"error": "Not a file"})
+                            return
+                        ext = phys.suffix.lower()
+                        ctype = _CONTENT_TYPES.get(ext) or mimetypes.guess_type(phys.name)[0] or "application/octet-stream"
+                        disp_type = "attachment" if download else "inline"
+                        safe_name = quote(target.name)
+                        self.stream_file(
+                            phys,
+                            int(phys.stat().st_size),
+                            content_type=ctype,
+                            disposition=f"{disp_type}; filename*=UTF-8''{safe_name}",
+                        )
+                    elif path == "/api/ui/preview":
+                        rel = (qs.get("path") or [""])[0]
+                        if (qs.get("info") or ["0"])[0] == "1":
+                            self.json_response(200, library.preview_info(rel), compress=True)
+                            return
+                        if "chapter" in qs:
+                            chapter_idx = int((qs.get("chapter") or ["0"])[0])
+                            self.json_response(200, library.preview_epub_chapter(rel, chapter_idx), compress=True)
+                            return
+                        page_raw = (qs.get("page") or ["0"])[0]
+                        page_idx = int(page_raw)
+                        target = resolve_under_root(library.canonical, rel)
+                        phys = target.resolve(strict=True)
+                        res = read_comic_page(phys, page_idx)
+                        if res is None:
+                            self.json_response(404, {"error": "Preview page not found"})
+                            return
+                        img_bytes, mime, total_pages = res
+                        self.send_bytes(
+                            200,
+                            mime,
+                            img_bytes,
+                            extra_headers={
+                                "Cache-Control": "private, max-age=300",
+                                "X-Total-Pages": str(total_pages),
+                            },
+                        )
+                    elif path == "/api/ui/sidecars":
+                        self.json_response(200, {"ok": True, "sidecars": library.list_sidecars(device_id=dev_param)})
+                    elif path == "/api/ui/sidecar":
+                        raw_name = (qs.get("name") or qs.get("path") or [""])[0]
+                        target = library.resolve_sidecar(raw_name, device_id=dev_param)
+                        self.stream_file(
+                            target,
+                            int(target.stat().st_size),
+                            content_type="application/x-tar",
+                            disposition=f'attachment; filename="{target.name}"',
+                        )
+                    elif path == "/api/ui/pairing":
+                        req_host = self.headers.get("Host")
+                        self.json_response(200, library.pairing_info(request_host=req_host, device_id=dev_param))
+                    else:
+                        self.json_response(404, {"error": "Not found"})
+                    return
+
+                # KOReader /v1/* routes (and optional /d/<id>/v1/*)
+                if v1_path in ("/v1/manifest", "/manifest.json"):
+                    if set(qs.keys()) - {"device"}:
                         self.json_response(400, {"error": "Query parameters are not allowed"})
                         return
-                    digest = path.rsplit("/", 1)[1]
-                    entry = library.file(digest)
+                    target_dev = self._resolve_v1_device(auth, path_dev, qs)
+                    if target_dev is None:
+                        return
+                    snap = library.manifest(device_id=target_dev)
+                    etag = f'"{snap["snapshot_id"]}"'
+                    if _etag_matches(self.headers.get("If-None-Match"), etag):
+                        self.send_not_modified(etag, extra_headers={"Cache-Control": "no-store"})
+                        return
+                    if self.command != "HEAD":
+                        library.record_manifest(self.client_address[0], snap, device_id=target_dev)
+                    self.json_response(200, snap, extra_headers={"ETag": etag}, compress=True)
+
+                elif re.fullmatch(r"/v1/files/[0-9a-f]{64}", v1_path):
+                    if set(qs.keys()) - {"device"}:
+                        self.json_response(400, {"error": "Query parameters are not allowed"})
+                        return
+                    target_dev = self._resolve_v1_device(auth, path_dev, qs)
+                    if target_dev is None:
+                        return
+                    digest = v1_path.rsplit("/", 1)[1]
+                    entry = library.file(digest, device_id=target_dev)
                     if entry is None:
                         self.json_response(404, {"error": "File not in selection"})
                         return
@@ -2180,14 +2713,21 @@ def make_handler(library: Library):
                         track_digest=digest,
                         track_path=entry.get("path") or digest[:12],
                         expected_fp=entry["fingerprint"],
+                        device_id=target_dev,
                     )
 
-                elif path == "/v1/sidecars":
-                    self.json_response(200, {"ok": True, "sidecars": library.list_sidecars()})
+                elif v1_path == "/v1/sidecars":
+                    target_dev = self._resolve_v1_device(auth, path_dev, qs)
+                    if target_dev is None:
+                        return
+                    self.json_response(200, {"ok": True, "sidecars": library.list_sidecars(device_id=target_dev)})
 
-                elif path in ("/v1/sidecars/download", "/api/ui/sidecar"):
+                elif v1_path == "/v1/sidecars/download":
+                    target_dev = self._resolve_v1_device(auth, path_dev, qs)
+                    if target_dev is None:
+                        return
                     raw_name = (qs.get("name") or qs.get("path") or [""])[0]
-                    target = library.resolve_sidecar(raw_name)
+                    target = library.resolve_sidecar(raw_name, device_id=target_dev)
                     self.stream_file(
                         target,
                         int(target.stat().st_size),
@@ -2195,83 +2735,11 @@ def make_handler(library: Library):
                         disposition=f'attachment; filename="{target.name}"',
                     )
 
-                elif path == "/api/ui/overview":
-                    self.json_response(200, library.overview())
-
-                elif path == "/api/ui/browse":
-                    rel = (qs.get("path") or [""])[0]
-                    self.json_response(200, library.browse(rel))
-
-                elif path == "/api/ui/cover":
-                    rel = (qs.get("path") or [""])[0]
-                    body, mime, etag = library.covers.get_cover(rel)
-                    self.send_bytes(
-                        200,
-                        mime,
-                        body,
-                        extra_headers={
-                            "ETag": etag,
-                            "Cache-Control": "private, max-age=300",
-                        },
-                    )
-
-                elif path == "/api/ui/file":
-                    rel = (qs.get("path") or [""])[0]
-                    download = (qs.get("download") or ["0"])[0] == "1"
-                    target = resolve_under_root(library.canonical, rel)
-                    phys = target.resolve(strict=True)
-                    if not phys.is_file():
-                        self.json_response(404, {"error": "Not a file"})
-                        return
-                    ext = phys.suffix.lower()
-                    ctype = _CONTENT_TYPES.get(ext) or mimetypes.guess_type(phys.name)[0] or "application/octet-stream"
-                    disp_type = "attachment" if download else "inline"
-                    safe_name = quote(target.name)
-                    self.stream_file(
-                        phys,
-                        int(phys.stat().st_size),
-                        content_type=ctype,
-                        disposition=f"{disp_type}; filename*=UTF-8''{safe_name}",
-                    )
-
-                elif path == "/api/ui/preview":
-                    rel = (qs.get("path") or [""])[0]
-                    if (qs.get("info") or ["0"])[0] == "1":
-                        self.json_response(200, library.preview_info(rel))
-                        return
-                    if "chapter" in qs:
-                        chapter_idx = int((qs.get("chapter") or ["0"])[0])
-                        self.json_response(200, library.preview_epub_chapter(rel, chapter_idx))
-                        return
-                    page_raw = (qs.get("page") or ["0"])[0]
-                    page_idx = int(page_raw)
-                    target = resolve_under_root(library.canonical, rel)
-                    phys = target.resolve(strict=True)
-                    res = read_comic_page(phys, page_idx)
-                    if res is None:
-                        self.json_response(404, {"error": "Preview page not found"})
-                        return
-                    img_bytes, mime, total_pages = res
-                    self.send_bytes(
-                        200,
-                        mime,
-                        img_bytes,
-                        extra_headers={
-                            "Cache-Control": "private, max-age=300",
-                            "X-Total-Pages": str(total_pages),
-                        },
-                    )
-
-                elif path == "/api/ui/sidecars":
-                    self.json_response(200, {"ok": True, "sidecars": library.list_sidecars()})
-
-                elif path == "/api/ui/pairing":
-                    req_host = self.headers.get("Host")
-                    self.json_response(200, library.pairing_info(request_host=req_host))
-
                 else:
                     self.json_response(404, {"error": "Not found"})
 
+            except UnknownDeviceError as exc:
+                self.json_response(404, {"ok": False, "error": str(exc)})
             except (ValueError, FileNotFoundError) as exc:
                 msg = str(exc)
                 code = 404 if "not found" in msg.lower() else 409 if "changed" in msg.lower() or "exceeds" in msg.lower() else 400
@@ -2279,94 +2747,162 @@ def make_handler(library: Library):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def do_DELETE(self) -> None:
+            auth = self._require_auth()
+            if auth is None:
+                return
+            route = urlsplit(self.path)
+            path = route.path
+            if path.startswith("/api/ui/") and auth[0] != "master":
+                self.json_response(403, {"ok": False, "error": "Device sync token cannot access Web UI admin routes"})
+                return
+            qs = parse_qs(route.query, keep_blank_values=True)
+            try:
+                if path == "/api/ui/devices":
+                    dev_id = (qs.get("device") or qs.get("device_id") or [""])[0]
+                    self.json_response(200, library.delete_device(dev_id))
+                else:
+                    self.json_response(404, {"error": "Not found"})
+            except UnknownDeviceError as exc:
+                self.json_response(404, {"ok": False, "error": str(exc)})
+            except DeviceConflictError as exc:
+                self.json_response(409, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                self.json_response(400, {"ok": False, "error": str(exc)})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def do_POST(self) -> None:
-            if not self.authorized():
-                self.json_response(401, {"error": "Authentication required"})
+            auth = self._require_auth()
+            if auth is None:
                 return
 
             route = urlsplit(self.path)
             path = route.path
+            qs = parse_qs(route.query, keep_blank_values=True)
+            path_dev, v1_path = _split_device_v1_path(path)
+
             try:
-                if path in ("/api/ui/select", "/api/ui/selection"):
-                    payload = self.read_json_body()
-                    res = library.update_selection(
-                        selected_paths=payload["selected_paths"] if "selected_paths" in payload else ...,
-                        action=payload.get("action"),
-                        path=payload.get("path"),
-                        paths=payload.get("paths"),
-                        selected=payload.get("selected"),
-                        force=bool(payload.get("force")),
-                    )
-                    self.json_response(200, res)
-
-                elif path == "/api/ui/settings":
-                    payload = self.read_json_body()
-                    self.json_response(200, library.update_settings(payload))
-
-                elif path == "/api/ui/mkdir":
-                    payload = self.read_json_body()
-                    res = library.create_folder(
-                        str(payload.get("path") or ""),
-                        str(payload.get("name") or ""),
-                    )
-                    self.json_response(200, res)
-
-                elif path == "/api/ui/move":
-                    payload = self.read_json_body()
-                    res = library.move_item(
-                        str(payload.get("src") or ""),
-                        str(payload.get("dst_dir") or ""),
-                    )
-                    self.json_response(200, res)
-
-                elif path == "/api/ui/upload":
-                    try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                    except ValueError:
-                        self.json_response(400, {"error": "Invalid Content-Length"})
+                if path.startswith("/api/ui/"):
+                    if auth[0] != "master":
+                        self.json_response(403, {"ok": False, "error": "Device sync token cannot access Web UI admin routes"})
                         return
-                    if length <= 0:
-                        self.close_connection = True
-                        self.json_response(400, {"error": "Empty or invalid upload body"})
-                        return
-                    if length > MAX_UPLOAD_BYTES:
-                        self.close_connection = True
-                        self.json_response(413, {"error": "Upload exceeds 2 GiB maximum size"})
-                        return
-                    ctype = self.headers.get("Content-Type", "")
-                    if ctype.lower().startswith("multipart/form-data"):
-                        boundary = _parse_multipart_boundary(ctype)
-                        fields, filename, temp_path, written, digest = _extract_multipart_upload(
-                            self.rfile, length, boundary, library.canonical,
+                    dev_query = (qs.get("device") or [None])[0]
+
+                    if path == "/api/ui/devices":
+                        payload = self.read_json_body()
+                        self.json_response(200, library.create_device(payload))
+
+                    elif path == "/api/ui/devices/delete":
+                        payload = self.read_json_body()
+                        dev_id = str(payload.get("device_id") or payload.get("device") or dev_query or "")
+                        self.json_response(200, library.delete_device(dev_id))
+
+                    elif path == "/api/ui/devices/rotate-token":
+                        payload = self.read_json_body()
+                        dev_id = str(payload.get("device_id") or payload.get("device") or dev_query or "")
+                        self.json_response(200, library.rotate_device_token(dev_id))
+
+                    elif path in ("/api/ui/select", "/api/ui/selection"):
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        res = library.update_selection(
+                            device_id=str(dev_id) if dev_id is not None else None,
+                            selected_paths=payload["selected_paths"] if "selected_paths" in payload else ...,
+                            action=payload.get("action"),
+                            path=payload.get("path"),
+                            paths=payload.get("paths"),
+                            selected=payload.get("selected"),
+                            force=bool(payload.get("force")),
                         )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/settings":
+                        payload = self.read_json_body()
+                        self.json_response(200, library.update_settings(payload, device_id=dev_query))
+
+                    elif path == "/api/ui/mkdir":
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        res = library.create_folder(
+                            str(payload.get("path") or ""),
+                            str(payload.get("name") or ""),
+                            device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/move":
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        res = library.move_item(
+                            str(payload.get("src") or ""),
+                            str(payload.get("dst_dir") or ""),
+                            device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/upload":
                         try:
-                            rel_dir = fields.get("path", "")
-                            auto_sync = fields.get("auto_sync", "").strip().lower() in ("1", "true", "yes")
-                            res = library.finalize_uploaded_temp(
-                                rel_dir, filename, temp_path, written, digest, auto_sync=auto_sync,
-                            )
-                        finally:
-                            temp_path.unlink(missing_ok=True)
-                        self.json_response(200, res)
-                    else:
-                        raw_dir = unquote(self.headers.get("X-Upload-Path", ""))
-                        raw_filename = unquote(self.headers.get("X-Upload-Filename", ""))
-                        auto_sync = self.headers.get("X-Auto-Sync", "").strip().lower() in ("1", "true", "yes")
-                        if not raw_filename:
-                            self.close_connection = True
-                            self.json_response(400, {"error": "Missing X-Upload-Filename header"})
+                            length = int(self.headers.get("Content-Length", "0"))
+                        except ValueError:
+                            self.json_response(400, {"error": "Invalid Content-Length"})
                             return
-                        res = library.save_upload_stream(
-                            raw_dir, raw_filename, self.rfile, length, auto_sync=auto_sync,
-                        )
-                        self.json_response(200, res)
+                        if length <= 0:
+                            self.close_connection = True
+                            self.json_response(400, {"error": "Empty or invalid upload body"})
+                            return
+                        if length > MAX_UPLOAD_BYTES:
+                            self.close_connection = True
+                            self.json_response(413, {"error": "Upload exceeds 2 GiB maximum size"})
+                            return
+                        hdr_dev = (self.headers.get("X-Device-Id") or "").strip() or dev_query
+                        ctype = self.headers.get("Content-Type", "")
+                        if ctype.lower().startswith("multipart/form-data"):
+                            boundary = _parse_multipart_boundary(ctype)
+                            fields, filename, temp_path, written, digest = _extract_multipart_upload(
+                                self.rfile, length, boundary, library.canonical,
+                            )
+                            try:
+                                rel_dir = fields.get("path", "")
+                                auto_sync = fields.get("auto_sync", "").strip().lower() in ("1", "true", "yes")
+                                dev_id = fields.get("device_id", "").strip() or hdr_dev
+                                res = library.finalize_uploaded_temp(
+                                    rel_dir, filename, temp_path, written, digest,
+                                    auto_sync=auto_sync, device_id=dev_id,
+                                )
+                            finally:
+                                temp_path.unlink(missing_ok=True)
+                            self.json_response(200, res)
+                        else:
+                            raw_dir = unquote(self.headers.get("X-Upload-Path", ""))
+                            raw_filename = unquote(self.headers.get("X-Upload-Filename", ""))
+                            auto_sync = self.headers.get("X-Auto-Sync", "").strip().lower() in ("1", "true", "yes")
+                            if not raw_filename:
+                                self.close_connection = True
+                                self.json_response(400, {"error": "Missing X-Upload-Filename header"})
+                                return
+                            res = library.save_upload_stream(
+                                raw_dir, raw_filename, self.rfile, length,
+                                auto_sync=auto_sync, device_id=hdr_dev,
+                            )
+                            self.json_response(200, res)
+                    else:
+                        self.json_response(404, {"error": "Not found"})
+                    return
 
-                elif path == "/v1/transfer/status":
+                # KOReader /v1/* routes (and optional /d/<id>/v1/*)
+                if v1_path == "/v1/transfer/status":
+                    target_dev = self._resolve_v1_device(auth, path_dev, qs)
+                    if target_dev is None:
+                        return
                     payload = self.read_json_body()
-                    library.record_client_status(self.client_address[0], payload)
+                    library.record_client_status(self.client_address[0], payload, device_id=target_dev)
                     self.json_response(200, {"ok": True})
 
-                elif path in ("/v1/sidecars", "/v1/sidecars/upload"):
+                elif v1_path in ("/v1/sidecars", "/v1/sidecars/upload"):
+                    target_dev = self._resolve_v1_device(auth, path_dev, qs)
+                    if target_dev is None:
+                        return
                     try:
                         length = int(self.headers.get("Content-Length", "0"))
                     except ValueError:
@@ -2375,7 +2911,7 @@ def make_handler(library: Library):
                     if length <= 0 or length > SIDECAR_LIMIT:
                         self.json_response(413, {"error": "Sidecar backup payload exceeds allowed size"})
                         return
-                    res = library.backup_sidecars(self.rfile, length)
+                    res = library.backup_sidecars(self.rfile, length, device_id=target_dev)
                     self.json_response(200, res)
 
                 else:
@@ -2391,6 +2927,10 @@ def make_handler(library: Library):
                     "reserve_bytes": exc.reserve_bytes,
                     "exceeds_max": exc.total_bytes > exc.max_bytes,
                 })
+            except UnknownDeviceError as exc:
+                self.json_response(404, {"ok": False, "error": str(exc)})
+            except DeviceConflictError as exc:
+                self.json_response(409, {"ok": False, "error": str(exc)})
             except PermissionError as exc:
                 self.close_connection = True
                 self.json_response(403, {"error": f"Permission denied: {exc}"})
