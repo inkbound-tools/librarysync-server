@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+import fnmatch
 import gzip
 import hashlib
 import hmac
@@ -27,8 +28,10 @@ import uuid
 from . import __version__
 from .covers import (
     BOOK_EXTS,
+    CUSTOM_FOLDER_COVER_NAMES,
     CoverCache,
     IMAGE_EXTS,
+    has_custom_folder_cover,
     list_comic_pages,
     natural_sort_key,
     normalize_rel_path,
@@ -52,7 +55,10 @@ FORMATS = BOOK_EXTS
 SIDECAR_LIMIT = 64 * 1024 * 1024
 MAX_JSON_BODY = 2 * 1024 * 1024
 MAX_UPLOAD_BYTES = 2 * GiB
+MAX_COVER_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_EPUB_CHAPTER_BYTES = 8 * 1024 * 1024
+SEARCH_MAX_RESULTS = 200
+_PREVIEWABLE_EXTS = {".pdf", ".cbz", ".cbr", ".epub", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
 DEFAULT_PORT = 8093
 DEFAULT_DEVICE_ID = "default"
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -181,6 +187,112 @@ def normalize_bind(raw: object) -> list[str]:
     else:
         items = []
     return list(dict.fromkeys(items)) or ["0.0.0.0"]
+
+
+def _validate_ignore_pattern(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("ignore_paths entries must be strings")
+    cleaned = raw.strip()
+    if any(ord(c) < 32 for c in cleaned) or "\\" in cleaned:
+        raise ValueError(f"Unsafe ignore pattern: {raw!r}")
+    if cleaned.startswith("/") or PurePosixPath(cleaned).is_absolute():
+        raise ValueError(f"Absolute paths are not allowed in ignore_paths: {raw!r}")
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        raise ValueError(f"Empty ignore pattern: {raw!r}")
+    for part in cleaned.split("/"):
+        if not part or part in (".", ".."):
+            raise ValueError(f"Unsafe path component in ignore_paths: {raw!r}")
+    return cleaned
+
+
+def normalize_ignore_paths(raw: object) -> list[str]:
+    """Validate and deduplicate relative ignore patterns (list of strings or newline-separated string)."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items: list[object] = raw.splitlines()
+        skip_comments = True
+    elif isinstance(raw, list):
+        items = raw
+        skip_comments = False
+    else:
+        raise ValueError("ignore_paths must be a list of relative patterns or a newline-separated string")
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("ignore_paths entries must be strings")
+        stripped = item.strip()
+        if not stripped:
+            continue
+        if skip_comments and stripped.startswith("#"):
+            continue
+        norm = _validate_ignore_pattern(stripped)
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
+
+
+def _load_ignore_rules(config: dict | None, library_dir: Path | str) -> list[str]:
+    """Load merged, deduplicated ignore rules from server config and optional .librarysyncignore."""
+    rules: list[str] = []
+    seen: set[str] = set()
+    if isinstance(config, dict) and config.get("ignore_paths") is not None:
+        for pat in normalize_ignore_paths(config.get("ignore_paths")):
+            if pat not in seen:
+                seen.add(pat)
+                rules.append(pat)
+
+    lib_root = Path(library_dir)
+    ignore_file = lib_root / ".librarysyncignore"
+    try:
+        if ignore_file.is_file():
+            resolved_root = lib_root.resolve(strict=True)
+            resolved_file = ignore_file.resolve(strict=True)
+            if resolved_file.is_relative_to(resolved_root):
+                for line in resolved_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    try:
+                        norm = _validate_ignore_pattern(stripped)
+                    except ValueError:
+                        continue
+                    if norm not in seen:
+                        seen.add(norm)
+                        rules.append(norm)
+    except OSError:
+        pass
+    return rules
+
+
+def _is_ignored_rel(rel_path: str, rules: list[str] | tuple[str, ...]) -> bool:
+    """Return True if a library-relative path matches any ignore rule."""
+    if not rules:
+        return False
+    rel = rel_path.strip().strip("/")
+    if not rel:
+        return False
+    parts = rel.split("/")
+    for raw_pat in rules:
+        pat = raw_pat.strip().rstrip("/")
+        if not pat:
+            continue
+        if "/" not in pat:
+            if any(part == pat or fnmatch.fnmatchcase(part, pat) for part in parts):
+                return True
+        else:
+            if rel == pat or rel.startswith(pat + "/") or fnmatch.fnmatchcase(rel, pat):
+                return True
+            acc = parts[0]
+            for part in parts[1:]:
+                acc = f"{acc}/{part}"
+                if fnmatch.fnmatchcase(acc, pat):
+                    return True
+    return False
 
 
 def detect_lan_ip() -> str:
@@ -367,6 +479,7 @@ def normalize_server_config(raw: dict, config_path: Path) -> dict:
     cfg["library_name"] = str(cfg.get("library_name") or "LibrarySync")
     cfg["parallel_downloads"] = max(1, min(8, int(cfg.get("parallel_downloads") or 4)))
     cfg["preset"] = str(cfg.get("preset") or "custom")
+    cfg["ignore_paths"] = normalize_ignore_paths(cfg.get("ignore_paths"))
     legacy_symlink_mode = bool(cfg.get("selection_dir")) and "selected_paths" not in raw
     if "selected_paths" not in cfg and not legacy_symlink_mode:
         cfg["selected_paths"] = None
@@ -470,7 +583,8 @@ class Library:
         self.last_scan = 0.0
         self.snapshot: dict | None = None
 
-        self.covers = CoverCache(self.canonical, self.cache_dir)
+        self.covers = CoverCache(self.canonical, self.cache_dir, is_ignored=self.is_ignored_rel)
+        self._ignore_file_sig: tuple[int, int, int] | None = self._read_ignore_sig()
 
         self.hashes: dict[str, dict] = {}
         for cand_index in (self.index_path, self.legacy_hashes_path):
@@ -502,6 +616,103 @@ class Library:
             return self.config_path.stat().st_mtime_ns if self.config_path.is_file() else None
         except OSError:
             return None
+
+    def _read_ignore_sig(self) -> tuple[int, int, int] | None:
+        ignore_file = self.canonical / ".librarysyncignore"
+        try:
+            if ignore_file.is_file():
+                st = ignore_file.stat()
+                return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+        return None
+
+    def _ignore_rules(self) -> list[str]:
+        return _load_ignore_rules(self.config, self.canonical)
+
+    def is_ignored_rel(self, rel_path: str) -> bool:
+        with self.lock:
+            self._maybe_reload_config()
+            return _is_ignored_rel(rel_path, self._ignore_rules())
+
+    def _prune_ignored_hashes(self) -> None:
+        rules = self._ignore_rules()
+        if not self.hashes:
+            return
+        pruned: dict[str, dict] = {}
+        for phys_str, entry in self.hashes.items():
+            try:
+                rel = Path(phys_str).relative_to(self.canonical).as_posix()
+            except ValueError:
+                continue
+            if not _is_ignored_rel(rel, rules):
+                pruned[phys_str] = entry
+        if len(pruned) != len(self.hashes):
+            self.hashes = pruned
+            atomic_json(self.index_path, self.hashes)
+
+    def _resolve_library_target(self, rel_path: str, *, require_file: bool = False) -> tuple[str, Path, Path]:
+        norm = normalize_rel_path(rel_path)
+        if _is_ignored_rel(norm, self._ignore_rules()):
+            raise FileNotFoundError(f"Path not found: {norm}")
+        target = resolve_under_root(self.canonical, norm)
+        phys = target.resolve(strict=True)
+        if require_file and not phys.is_file():
+            raise FileNotFoundError(f"File not found: {norm}")
+        return norm, target, phys
+
+    def resolve_file_target(self, rel_path: str) -> tuple[str, Path, Path]:
+        with self.lock:
+            self._maybe_reload_config()
+            return self._resolve_library_target(rel_path, require_file=True)
+
+    def get_cover(self, rel_path: str) -> tuple[bytes, str, str]:
+        with self.lock:
+            self._maybe_reload_config()
+            norm, _, _ = self._resolve_library_target(rel_path)
+            return self.covers.get_cover(norm)
+
+    def _invalidate_cover_and_ancestors(self, norm_rel: str) -> None:
+        cur = norm_rel
+        while cur:
+            self.covers.invalidate_path(cur)
+            if "/" not in cur:
+                break
+            cur = cur.rsplit("/", 1)[0]
+
+    def set_folder_cover(self, rel_dir: str, payload: bytes) -> dict:
+        ext = _detect_cover_ext(payload)
+        if ext is None:
+            raise ValueError("Invalid cover image (expected JPEG, PNG, or WebP)")
+        with self.lock:
+            self._maybe_reload_config()
+            norm, _, phys = self._resolve_library_target(rel_dir)
+            if not phys.is_dir():
+                raise ValueError(f"Not a directory: {norm}")
+            dest = phys / f".cover{ext}"
+            atomic_write_bytes(dest, payload, mode=0o644)
+            for old_name in CUSTOM_FOLDER_COVER_NAMES:
+                if old_name != dest.name:
+                    (phys / old_name).unlink(missing_ok=True)
+            self._invalidate_cover_and_ancestors(norm)
+            return {"ok": True, "path": norm, "has_custom_cover": True}
+
+    def delete_folder_cover(self, rel_dir: str) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            norm, _, phys = self._resolve_library_target(rel_dir)
+            if not phys.is_dir():
+                raise ValueError(f"Not a directory: {norm}")
+            for cover_name in CUSTOM_FOLDER_COVER_NAMES:
+                (phys / cover_name).unlink(missing_ok=True)
+            self._invalidate_cover_and_ancestors(norm)
+            return {"ok": True, "path": norm, "has_custom_cover": False}
+
+    def preview_comic_page(self, rel_path: str, page_idx: int) -> tuple[bytes, str, int] | None:
+        with self.lock:
+            self._maybe_reload_config()
+            _, _, phys = self._resolve_library_target(rel_path, require_file=True)
+        return read_comic_page(phys, page_idx)
 
     def _init_transfer_state(self) -> None:
         def_id = self.default_device_id
@@ -554,42 +765,53 @@ class Library:
         if "selected_paths" in def_dev:
             sel = def_dev["selected_paths"]
             self.config["selected_paths"] = list(sel) if isinstance(sel, list) else sel
+        self.config["ignore_paths"] = normalize_ignore_paths(self.config.get("ignore_paths"))
         self.snapshot = self._snapshots.get(def_id)
         self.entries = self._entries.get(def_id, {})
         self.last_scan = self._last_scans.get(def_id, 0.0)
 
     def _maybe_reload_config(self) -> None:
+        cur_ignore_sig = self._read_ignore_sig()
+        ignore_changed = cur_ignore_sig != self._ignore_file_sig
+        if ignore_changed:
+            self._ignore_file_sig = cur_ignore_sig
+
         cur_mtime = self._read_config_mtime()
-        if cur_mtime is None or self._config_mtime_ns is None or cur_mtime == self._config_mtime_ns:
-            return
-        try:
-            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(raw, dict):
-            return
-        def_id = str(raw.get("default_device_id") or self.default_device_id)
-        raw_devs = raw.get("devices")
-        old_devs = self.config.get("devices", {})
-        if isinstance(raw_devs, dict) and def_id in raw_devs and isinstance(raw_devs[def_id], dict) and def_id in old_devs:
-            old_def = old_devs[def_id]
-            new_def = raw_devs[def_id]
-            for top_k, dev_k in (
-                ("selected_paths", "selected_paths"),
-                ("device_name", "name"),
-                ("preset", "preset"),
-                ("max_bytes", "max_bytes"),
-                ("reserve_bytes", "reserve_bytes"),
-                ("parallel_downloads", "parallel_downloads"),
-            ):
-                if raw.get(top_k) != self.config.get(top_k) and new_def.get(dev_k) == old_def.get(dev_k):
-                    new_def[dev_k] = raw.get(top_k)
-        self.config = normalize_server_config(raw, self.config_path)
-        self._config_mtime_ns = cur_mtime
-        self._snapshots.clear()
-        self._entries.clear()
-        self._last_scans.clear()
-        self._sync_default_mirrors()
+        config_changed = (
+            cur_mtime is not None
+            and self._config_mtime_ns is not None
+            and cur_mtime != self._config_mtime_ns
+        )
+        if config_changed:
+            try:
+                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            if isinstance(raw, dict):
+                def_id = str(raw.get("default_device_id") or self.default_device_id)
+                raw_devs = raw.get("devices")
+                old_devs = self.config.get("devices", {})
+                if isinstance(raw_devs, dict) and def_id in raw_devs and isinstance(raw_devs[def_id], dict) and def_id in old_devs:
+                    old_def = old_devs[def_id]
+                    new_def = raw_devs[def_id]
+                    for top_k, dev_k in (
+                        ("selected_paths", "selected_paths"),
+                        ("device_name", "name"),
+                        ("preset", "preset"),
+                        ("max_bytes", "max_bytes"),
+                        ("reserve_bytes", "reserve_bytes"),
+                        ("parallel_downloads", "parallel_downloads"),
+                    ):
+                        if raw.get(top_k) != self.config.get(top_k) and new_def.get(dev_k) == old_def.get(dev_k):
+                            new_def[dev_k] = raw.get(top_k)
+                self.config = normalize_server_config(raw, self.config_path)
+                self._config_mtime_ns = cur_mtime
+
+        if config_changed or ignore_changed:
+            self._snapshots.clear()
+            self._entries.clear()
+            self._last_scans.clear()
+            self._sync_default_mirrors()
 
     def _resolve_device_id(self, device_id: str | None = None) -> str:
         did = (device_id or "").strip() or self.default_device_id
@@ -686,6 +908,7 @@ class Library:
                 return cached_snap
 
             json_mode, select_all, selected_list = self._parse_selection(did)
+            ignore_rules = self._ignore_rules()
             if json_mode:
                 if not self.canonical.is_dir():
                     raise ValueError("Library directory is unavailable")
@@ -713,6 +936,8 @@ class Library:
                     rel = prefix + child.name
                     if any(ord(c) < 32 for c in rel) or "\\" in rel:
                         raise ValueError("Unsupported filename in library")
+                    if _is_ignored_rel(rel, ignore_rules):
+                        continue
                     physical = child.resolve(strict=True)
                     allowed = (
                         physical.is_relative_to(self.canonical)
@@ -788,15 +1013,17 @@ class Library:
     def rebuild_index(self, force: bool = False) -> dict:
         """Scan entire library_dir and refresh SHA-256 index in cache/index.json."""
         with self.lock:
+            self._maybe_reload_config()
             if not self.canonical.is_dir():
                 raise ValueError("Library directory is unavailable")
+            ignore_rules = self._ignore_rules()
             scanned = 0
             hashed = 0
             total_bytes = 0
             new_cache: dict[str, dict] = {}
             seen_dirs: set[Path] = set()
 
-            def walk(directory: Path) -> None:
+            def walk(directory: Path, prefix: str) -> None:
                 nonlocal scanned, hashed, total_bytes
                 real_dir = directory.resolve(strict=True)
                 if real_dir in seen_dirs or not real_dir.is_relative_to(self.canonical):
@@ -805,6 +1032,9 @@ class Library:
                 for child in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
                     if child.name.startswith(".") or child.name.endswith(".sdr"):
                         continue
+                    rel = prefix + child.name
+                    if _is_ignored_rel(rel, ignore_rules):
+                        continue
                     try:
                         phys = child.resolve(strict=True)
                     except OSError:
@@ -812,7 +1042,7 @@ class Library:
                     if not phys.is_relative_to(self.canonical):
                         continue
                     if child.is_dir():
-                        walk(child)
+                        walk(child, rel + "/")
                     elif child.is_file() and child.suffix.lower() in FORMATS:
                         stamp = fingerprint(phys)
                         old = self.hashes.get(str(phys))
@@ -825,7 +1055,7 @@ class Library:
                         scanned += 1
                         total_bytes += stamp[0]
 
-            walk(self.canonical)
+            walk(self.canonical, "")
             self.hashes = new_cache
             atomic_json(self.index_path, new_cache)
             return {
@@ -849,8 +1079,11 @@ class Library:
         selected: set[str] = set()
         if not self.selection.is_dir():
             return selected
+        ignore_rules = self._ignore_rules()
         for child in self.selection.iterdir():
             if child.name.startswith(".") or child.name.endswith(".sdr"):
+                continue
+            if _is_ignored_rel(child.name, ignore_rules):
                 continue
             try:
                 phys = child.resolve(strict=True)
@@ -861,6 +1094,10 @@ class Library:
         return selected
 
     def _list_dir_children(self, rel_dir: str) -> list[str]:
+        ignore_rules = self._ignore_rules()
+        norm_dir = rel_dir.strip("/")
+        if norm_dir and _is_ignored_rel(norm_dir, ignore_rules):
+            return []
         target = self.canonical if not rel_dir else resolve_under_root(self.canonical, rel_dir)
         if not target.is_dir():
             return []
@@ -871,6 +1108,9 @@ class Library:
                 continue
             if any(ord(c) < 32 for c in child.name) or "\\" in child.name:
                 continue
+            rel = prefix + child.name
+            if _is_ignored_rel(rel, ignore_rules):
+                continue
             try:
                 phys = child.resolve(strict=True)
             except OSError:
@@ -878,19 +1118,32 @@ class Library:
             if not phys.is_relative_to(self.canonical):
                 continue
             if child.is_dir() or (child.is_file() and child.suffix.lower() in FORMATS):
-                items.append(prefix + child.name)
+                items.append(rel)
         return items
 
-    def _dir_stats(self, directory: Path, prefix: str, parents: frozenset[Path], json_mode: bool, select_all: bool, selected_list: list[str], legacy_selected: set[str]) -> tuple[int, int, int, int]:
+    def _dir_stats(
+        self,
+        directory: Path,
+        prefix: str,
+        parents: frozenset[Path],
+        json_mode: bool,
+        select_all: bool,
+        selected_list: list[str],
+        legacy_selected: set[str],
+        ignore_rules: list[str] | None = None,
+    ) -> tuple[int, int, int, int]:
         real_dir = directory.resolve(strict=True)
         if real_dir in parents:
             raise ValueError("Circular symlink detected in library")
+        rules = self._ignore_rules() if ignore_rules is None else ignore_rules
         f_count = b_count = sf_count = sb_count = 0
         for child in directory.iterdir():
             if child.name.startswith(".") or child.name.endswith(".sdr"):
                 continue
             rel = prefix + child.name
             if any(ord(c) < 32 for c in rel) or "\\" in rel:
+                continue
+            if _is_ignored_rel(rel, rules):
                 continue
             try:
                 phys = child.resolve(strict=True)
@@ -901,7 +1154,7 @@ class Library:
             if child.is_dir():
                 cf, cb, csf, csb = self._dir_stats(
                     child, rel + "/", parents | {real_dir},
-                    json_mode, select_all, selected_list, legacy_selected,
+                    json_mode, select_all, selected_list, legacy_selected, rules,
                 )
                 f_count += cf
                 b_count += cb
@@ -929,6 +1182,9 @@ class Library:
             if not self.canonical.is_dir():
                 raise ValueError("Library directory is unavailable")
             norm_path = "" if not rel_path.strip("/") else normalize_rel_path(rel_path)
+            ignore_rules = self._ignore_rules()
+            if norm_path and _is_ignored_rel(norm_path, ignore_rules):
+                raise FileNotFoundError(f"Directory not found: {norm_path}")
             target = self.canonical if not norm_path else resolve_under_root(self.canonical, norm_path)
             if not target.is_dir():
                 raise ValueError(f"Not a directory: {norm_path}")
@@ -948,71 +1204,30 @@ class Library:
                     continue
                 if any(ord(c) < 32 for c in child.name) or "\\" in child.name:
                     continue
+                rel = prefix + child.name
+                if _is_ignored_rel(rel, ignore_rules):
+                    continue
                 try:
                     phys = child.resolve(strict=True)
                 except OSError:
                     continue
                 if not phys.is_relative_to(self.canonical):
                     continue
-                rel = prefix + child.name
                 st = phys.stat()
                 if child.is_dir():
                     fc, bc, sfc, sbc = self._dir_stats(
                         child, rel + "/", frozenset({root_real}),
+                        json_mode, select_all, selected_list, legacy_selected, ignore_rules,
+                    )
+                    entries.append(self._build_dir_entry(
+                        child.name, rel, phys, st, fc, bc, sfc, sbc,
                         json_mode, select_all, selected_list, legacy_selected,
-                    )
-                    if json_mode:
-                        direct_sel = select_all or self._path_matches(rel, selected_list)
-                        has_child_sel = any(s.startswith(rel + "/") for s in selected_list)
-                    else:
-                        top = rel.split("/", 1)[0]
-                        direct_sel = top in legacy_selected
-                        has_child_sel = False
-                    if direct_sel or (fc > 0 and sfc == fc):
-                        sync_state = "selected"
-                    elif has_child_sel or sfc > 0:
-                        sync_state = "partial"
-                    else:
-                        sync_state = "unselected"
-                    entries.append({
-                        "name": child.name,
-                        "path": rel,
-                        "is_dir": True,
-                        "ext": "dir",
-                        "files": fc,
-                        "bytes": bc,
-                        "selected_files": sfc,
-                        "selected_bytes": sbc,
-                        "mtime": int(st.st_mtime),
-                        "sync_state": sync_state,
-                        "selected": sync_state != "unselected",
-                        "has_cover": True,
-                        "previewable": False,
-                    })
+                    ))
                 elif child.is_file() and child.suffix.lower() in FORMATS:
-                    ext = child.suffix.lower()
-                    sz = int(st.st_size)
-                    top = rel.split("/", 1)[0]
-                    is_sel = (
-                        (select_all or self._path_matches(rel, selected_list))
-                        if json_mode
-                        else (top in legacy_selected)
-                    )
-                    entries.append({
-                        "name": child.name,
-                        "path": rel,
-                        "is_dir": False,
-                        "ext": ext.lstrip("."),
-                        "files": 1,
-                        "bytes": sz,
-                        "selected_files": 1 if is_sel else 0,
-                        "selected_bytes": sz if is_sel else 0,
-                        "mtime": int(st.st_mtime),
-                        "sync_state": "selected" if is_sel else "unselected",
-                        "selected": is_sel,
-                        "has_cover": True,
-                        "previewable": ext in {".pdf", ".cbz", ".cbr", ".epub", ".txt", ".png", ".jpg", ".jpeg", ".webp"},
-                    })
+                    entries.append(self._build_file_entry(
+                        child.name, rel, child.suffix.lower(), st,
+                        json_mode, select_all, selected_list, legacy_selected,
+                    ))
 
             breadcrumbs: list[dict[str, str]] = [{"name": self.config.get("library_name", "LibrarySync"), "path": ""}]
             if norm_path:
@@ -1029,6 +1244,214 @@ class Library:
                 "breadcrumbs": breadcrumbs,
                 "items": entries,
                 "overview": overview,
+            }
+
+    def _build_dir_entry(
+        self,
+        name: str,
+        rel: str,
+        phys: Path,
+        st: os.stat_result,
+        fc: int,
+        bc: int,
+        sfc: int,
+        sbc: int,
+        json_mode: bool,
+        select_all: bool,
+        selected_list: list[str],
+        legacy_selected: set[str],
+        *,
+        parent_dir: str | None = None,
+    ) -> dict:
+        if json_mode:
+            direct_sel = select_all or self._path_matches(rel, selected_list)
+            has_child_sel = any(s.startswith(rel + "/") for s in selected_list)
+        else:
+            top = rel.split("/", 1)[0]
+            direct_sel = top in legacy_selected
+            has_child_sel = False
+        if direct_sel or (fc > 0 and sfc == fc):
+            sync_state = "selected"
+        elif has_child_sel or sfc > 0:
+            sync_state = "partial"
+        else:
+            sync_state = "unselected"
+        entry = {
+            "name": name,
+            "path": rel,
+            "is_dir": True,
+            "ext": "dir",
+            "files": fc,
+            "bytes": bc,
+            "selected_files": sfc,
+            "selected_bytes": sbc,
+            "mtime": int(st.st_mtime),
+            "sync_state": sync_state,
+            "selected": sync_state != "unselected",
+            "has_cover": True,
+            "has_custom_cover": has_custom_folder_cover(phys, library_root=self.canonical),
+            "previewable": False,
+        }
+        if parent_dir is not None:
+            entry["parent_dir"] = parent_dir
+        return entry
+
+    def _build_file_entry(
+        self,
+        name: str,
+        rel: str,
+        ext: str,
+        st: os.stat_result,
+        json_mode: bool,
+        select_all: bool,
+        selected_list: list[str],
+        legacy_selected: set[str],
+        *,
+        parent_dir: str | None = None,
+    ) -> dict:
+        sz = int(st.st_size)
+        top = rel.split("/", 1)[0]
+        is_sel = (
+            (select_all or self._path_matches(rel, selected_list))
+            if json_mode
+            else (top in legacy_selected)
+        )
+        entry = {
+            "name": name,
+            "path": rel,
+            "is_dir": False,
+            "ext": ext.lstrip("."),
+            "files": 1,
+            "bytes": sz,
+            "selected_files": 1 if is_sel else 0,
+            "selected_bytes": sz if is_sel else 0,
+            "mtime": int(st.st_mtime),
+            "sync_state": "selected" if is_sel else "unselected",
+            "selected": is_sel,
+            "has_cover": True,
+            "has_custom_cover": False,
+            "previewable": ext in _PREVIEWABLE_EXTS,
+        }
+        if parent_dir is not None:
+            entry["parent_dir"] = parent_dir
+        return entry
+
+    def search(
+        self,
+        query: str,
+        rel_path: str = "",
+        device_id: str | None = None,
+        limit: int = SEARCH_MAX_RESULTS,
+    ) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did, _ = self._resolve_device(device_id)
+            if not self.canonical.is_dir():
+                raise ValueError("Library directory is unavailable")
+            norm_scope = "" if not (rel_path or "").strip("/") else normalize_rel_path(rel_path)
+            ignore_rules = self._ignore_rules()
+            if norm_scope:
+                if _is_ignored_rel(norm_scope, ignore_rules):
+                    raise FileNotFoundError(f"Directory not found: {norm_scope}")
+                start_dir = resolve_under_root(self.canonical, norm_scope)
+                if not start_dir.is_dir():
+                    raise ValueError(f"Not a directory: {norm_scope}")
+            else:
+                start_dir = self.canonical
+
+            tokens = [tok for tok in (query or "").strip().casefold().split() if tok]
+            if not tokens:
+                return {
+                    "ok": True,
+                    "query": query,
+                    "scope": norm_scope,
+                    "device_id": did,
+                    "items": [],
+                    "truncated": False,
+                }
+
+            json_mode, select_all, selected_list = self._parse_selection(did)
+            legacy_selected = set() if json_mode else self._legacy_symlink_selected()
+            matches: list[dict] = []
+            root_real = self.canonical.resolve(strict=True)
+            start_prefix = f"{norm_scope}/" if norm_scope else ""
+
+            def walk(directory: Path, prefix: str, parents: frozenset[Path]) -> tuple[int, int, int, int]:
+                real_dir = directory.resolve(strict=True)
+                if real_dir in parents:
+                    raise ValueError("Circular symlink detected in library")
+                next_parents = parents | {real_dir}
+                f_count = b_count = sf_count = sb_count = 0
+                try:
+                    scandir_it = list(os.scandir(directory))
+                except OSError:
+                    return 0, 0, 0, 0
+                for entry in scandir_it:
+                    name = entry.name
+                    if name.startswith(".") or name.endswith(".sdr"):
+                        continue
+                    rel = prefix + name
+                    if any(ord(c) < 32 for c in rel) or "\\" in rel:
+                        continue
+                    if _is_ignored_rel(rel, ignore_rules):
+                        continue
+                    child = Path(entry.path)
+                    try:
+                        phys = child.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if not phys.is_relative_to(self.canonical):
+                        continue
+                    st = phys.stat()
+                    parent_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+                    hay = rel.casefold()
+                    is_match = all(tok in hay for tok in tokens)
+                    if phys.is_dir():
+                        cf, cb, csf, csb = walk(child, rel + "/", next_parents)
+                        f_count += cf
+                        b_count += cb
+                        sf_count += csf
+                        sb_count += csb
+                        if is_match:
+                            matches.append(self._build_dir_entry(
+                                name, rel, phys, st, cf, cb, csf, csb,
+                                json_mode, select_all, selected_list, legacy_selected,
+                                parent_dir=parent_dir,
+                            ))
+                    elif phys.is_file():
+                        ext = phys.suffix.lower()
+                        if ext not in FORMATS:
+                            continue
+                        sz = int(st.st_size)
+                        f_count += 1
+                        b_count += sz
+                        top_name = rel.split("/", 1)[0]
+                        is_sel = (
+                            (select_all or self._path_matches(rel, selected_list))
+                            if json_mode
+                            else (top_name in legacy_selected)
+                        )
+                        if is_sel:
+                            sf_count += 1
+                            sb_count += sz
+                        if is_match:
+                            matches.append(self._build_file_entry(
+                                name, rel, ext, st,
+                                json_mode, select_all, selected_list, legacy_selected,
+                                parent_dir=parent_dir,
+                            ))
+                return f_count, b_count, sf_count, sb_count
+
+            walk(start_dir, start_prefix, frozenset({root_real}) if norm_scope else frozenset())
+            matches.sort(key=lambda it: (0 if it["is_dir"] else 1, natural_sort_key(it["path"])))
+            truncated = len(matches) > limit
+            return {
+                "ok": True,
+                "query": query,
+                "scope": norm_scope,
+                "device_id": did,
+                "items": matches[:limit],
+                "truncated": truncated,
             }
 
     def _remove_with_expansion(self, current: list[str], target_rel: str) -> list[str]:
@@ -1096,6 +1519,7 @@ class Library:
             json_mode, select_all, current_list = self._parse_selection(did)
             if not json_mode:
                 current_list = sorted(self._legacy_symlink_selected())
+            ignore_rules = self._ignore_rules()
 
             if selected_paths is not ...:
                 if selected_paths is None:
@@ -1107,6 +1531,8 @@ class Library:
                     seen: set[str] = set()
                     for raw in selected_paths:
                         norm = normalize_rel_path(raw)
+                        if _is_ignored_rel(norm, ignore_rules):
+                            raise ValueError(f"Path is ignored: {norm}")
                         resolve_under_root(self.canonical, norm)
                         if norm not in seen:
                             seen.add(norm)
@@ -1129,6 +1555,9 @@ class Library:
                 norm_targets = []
                 for t in target_list:
                     nt = normalize_rel_path(t)
+                    should_add = (action == "add") or (action == "toggle" and bool(selected))
+                    if should_add and _is_ignored_rel(nt, ignore_rules):
+                        raise ValueError(f"Path is ignored: {nt}")
                     resolve_under_root(self.canonical, nt)
                     norm_targets.append(nt)
 
@@ -1258,10 +1687,25 @@ class Library:
                 new_token = self._generate_unique_token()
                 self.config["token"] = new_token
 
+            new_ignore_paths = list(self.config.get("ignore_paths") or [])
+            ignore_changed = False
+            if "ignore_paths" in payload and payload["ignore_paths"] is not None:
+                parsed_ignore = normalize_ignore_paths(payload["ignore_paths"])
+                ignore_changed = parsed_ignore != new_ignore_paths
+                new_ignore_paths = parsed_ignore
+
             self.config["library_name"] = new_lib_name
+            self.config["ignore_paths"] = new_ignore_paths
             self.config["devices"][did] = new_dev
-            self._snapshots.pop(did, None)
-            self._last_scans[did] = 0.0
+            if ignore_changed:
+                self._snapshots.clear()
+                self._entries.clear()
+                self._last_scans.clear()
+                self._prune_ignored_hashes()
+            else:
+                self._snapshots.pop(did, None)
+                self._entries.pop(did, None)
+                self._last_scans[did] = 0.0
             self._save_config()
             out = self.overview(device_id=did)
             if new_token is not None:
@@ -1679,6 +2123,7 @@ class Library:
                 "selection_mode": "json" if json_mode else "symlink",
                 "selected_all": select_all if json_mode else False,
                 "selected_paths": dev.get("selected_paths") if json_mode else sorted(legacy_selected),
+                "ignore_paths": list(self.config.get("ignore_paths") or []),
                 "total_library_files": total_files,
                 "total_library_bytes": total_bytes,
                 "selected_files": sel_files,
@@ -1849,6 +2294,8 @@ class Library:
         if not cleaned:
             return "", self.canonical.resolve(strict=True)
         norm = normalize_rel_path(cleaned)
+        if _is_ignored_rel(norm, self._ignore_rules()):
+            raise ValueError(f"Path is ignored: {norm}")
         target = resolve_under_root(self.canonical, norm)
         phys = target.resolve(strict=True)
         if not phys.is_dir():
@@ -1857,14 +2304,17 @@ class Library:
 
     def create_folder(self, rel_dir: str, name: str, *, device_id: str | None = None) -> dict:
         with self.lock:
+            self._maybe_reload_config()
             did = self._resolve_device_id(device_id)
             norm_parent, parent_phys = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(name)
+            rel_new = f"{norm_parent}/{clean_name}" if norm_parent else clean_name
+            if _is_ignored_rel(rel_new, self._ignore_rules()):
+                raise ValueError(f"Target path is ignored: {rel_new}")
             dest = parent_phys / clean_name
             if dest.exists() or dest.is_symlink():
                 raise ValueError(f"Already exists: {clean_name}")
             dest.mkdir(parents=False, exist_ok=False)
-            rel_new = f"{norm_parent}/{clean_name}" if norm_parent else clean_name
             self._snapshots.clear()
             self._last_scans.clear()
             self.snapshot = None
@@ -1877,7 +2327,10 @@ class Library:
             did = self._resolve_device_id(device_id)
             if not self.canonical.is_dir():
                 raise ValueError("Library directory is unavailable")
+            ignore_rules = self._ignore_rules()
             norm_src = normalize_rel_path(src_rel)
+            if _is_ignored_rel(norm_src, ignore_rules):
+                raise ValueError(f"Source path is ignored: {norm_src}")
             src_path = resolve_under_root(self.canonical, norm_src)
             src_phys = src_path.resolve(strict=True)
             norm_dst_dir, dst_dir_phys = self._resolve_dir(dst_dir_rel)
@@ -1887,6 +2340,8 @@ class Library:
 
             dst_path = dst_dir_phys / src_path.name
             dst_rel = f"{norm_dst_dir}/{src_path.name}" if norm_dst_dir else src_path.name
+            if _is_ignored_rel(dst_rel, ignore_rules):
+                raise ValueError(f"Destination path is ignored: {dst_rel}")
             if dst_rel == norm_src:
                 raise ValueError("Source and destination are the same")
             if dst_path.exists() or dst_path.is_symlink():
@@ -1962,9 +2417,13 @@ class Library:
         device_id: str | None = None,
     ) -> dict:
         with self.lock:
+            self._maybe_reload_config()
             did = self._resolve_device_id(device_id)
             norm_dir, target_dir = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(filename)
+            rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
+            if _is_ignored_rel(rel_dest, self._ignore_rules()):
+                raise ValueError(f"Upload target path is ignored: {rel_dest}")
             dest = target_dir / clean_name
             if dest.is_symlink() or dest.is_dir():
                 raise ValueError("Invalid upload target")
@@ -1975,7 +2434,6 @@ class Library:
                 shutil.move(str(temp_path), str(dest))
 
             phys = dest.resolve(strict=True)
-            rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
             self.hashes[str(phys)] = {"fingerprint": fingerprint(phys), "sha256": digest}
             atomic_json(self.index_path, self.hashes)
             self._snapshots.clear()
@@ -2019,9 +2477,13 @@ class Library:
         device_id: str | None = None,
     ) -> dict:
         with self.lock:
+            self._maybe_reload_config()
             did = self._resolve_device_id(device_id)
-            _, target_dir = self._resolve_dir(rel_dir)
+            norm_dir, target_dir = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(filename)
+            rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
+            if _is_ignored_rel(rel_dest, self._ignore_rules()):
+                raise ValueError(f"Upload target path is ignored: {rel_dest}")
             dest_check = target_dir / clean_name
             if dest_check.is_symlink() or dest_check.is_dir():
                 raise ValueError("Invalid upload target")
@@ -2050,19 +2512,18 @@ class Library:
             temp.unlink(missing_ok=True)
 
     def preview_info(self, rel_path: str) -> dict:
-        target = resolve_under_root(self.canonical, rel_path)
-        phys = target.resolve(strict=True)
-        if not phys.is_file():
-            raise ValueError("Not a file")
+        with self.lock:
+            self._maybe_reload_config()
+            norm_path, target, phys = self._resolve_library_target(rel_path, require_file=True)
         ext = phys.suffix.lower()
         name = target.name
         if ext in (".cbz", ".cbr"):
             pages = list_comic_pages(phys)
-            return {"ok": True, "kind": "comic", "name": name, "path": rel_path, "pages": len(pages)}
+            return {"ok": True, "kind": "comic", "name": name, "path": norm_path, "pages": len(pages)}
         if ext == ".pdf":
-            return {"ok": True, "kind": "pdf", "name": name, "path": rel_path}
+            return {"ok": True, "kind": "pdf", "name": name, "path": norm_path}
         if ext in IMAGE_EXTS:
-            return {"ok": True, "kind": "image", "name": name, "path": rel_path}
+            return {"ok": True, "kind": "image", "name": name, "path": norm_path}
         if ext == ".txt":
             with phys.open("rb") as fp:
                 raw = fp.read(128 * 1024)
@@ -2071,20 +2532,21 @@ class Library:
                 "ok": True,
                 "kind": "text",
                 "name": name,
-                "path": rel_path,
+                "path": norm_path,
                 "text": text,
                 "truncated": phys.stat().st_size > 128 * 1024,
             }
         if ext == ".epub":
             meta = _extract_epub_preview(phys)
-            return {"ok": True, "kind": "epub", "name": name, "path": rel_path, **meta}
-        return {"ok": True, "kind": "download", "name": name, "path": rel_path}
+            return {"ok": True, "kind": "epub", "name": name, "path": norm_path, **meta}
+        return {"ok": True, "kind": "download", "name": name, "path": norm_path}
 
     def preview_epub_chapter(self, rel_path: str, chapter_idx: int) -> dict:
         import zipfile
-        target = resolve_under_root(self.canonical, rel_path)
-        phys = target.resolve(strict=True)
-        if not phys.is_file() or phys.suffix.lower() != ".epub":
+        with self.lock:
+            self._maybe_reload_config()
+            _, _, phys = self._resolve_library_target(rel_path, require_file=True)
+        if phys.suffix.lower() != ".epub":
             raise ValueError("Not an EPUB file")
         parsed = _parse_epub_book(phys)
         spine: list[dict[str, str]] = parsed["spine"]
@@ -2108,6 +2570,85 @@ class Library:
             "title": entry["title"],
             "html": sanitized,
         }
+
+
+def _detect_cover_ext(data: bytes) -> str | None:
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _extract_multipart_cover(raw_body: bytes, boundary: bytes) -> bytes:
+    marker = b"--" + boundary
+    pos = raw_body.find(marker)
+    if pos == -1:
+        raise ValueError("Malformed multipart upload")
+    fallback_data: bytes | None = None
+    while pos != -1:
+        pos += len(marker)
+        if raw_body[pos:pos + 2] == b"--":
+            break
+        if raw_body[pos:pos + 2] == b"\r\n":
+            pos += 2
+        elif raw_body[pos:pos + 1] == b"\n":
+            pos += 1
+        else:
+            raise ValueError("Malformed multipart part delimiter")
+        next_pos = raw_body.find(b"\n" + marker, pos)
+        if next_pos == -1:
+            raise ValueError("Unterminated multipart part")
+        part_end = next_pos - 1 if next_pos > pos and raw_body[next_pos - 1:next_pos] == b"\r" else next_pos
+        part = raw_body[pos:part_end]
+        hdr_end = part.find(b"\r\n\r\n")
+        sep_len = 4
+        if hdr_end == -1:
+            hdr_end = part.find(b"\n\n")
+            sep_len = 2
+        if hdr_end == -1:
+            raise ValueError("Malformed multipart part headers")
+        raw_headers = part[:hdr_end].decode("utf-8", errors="replace")
+        body = part[hdr_end + sep_len:]
+        part_name = ""
+        part_filename: str | None = None
+        for line in raw_headers.splitlines():
+            if line.lower().startswith("content-disposition:"):
+                nm = re.search(r'name="([^"]*)"', line)
+                if nm:
+                    part_name = nm.group(1)
+                fn = re.search(r'filename="([^"]*)"', line)
+                if fn:
+                    part_filename = fn.group(1)
+        if part_name == "file" and (part_filename is not None or body):
+            return body
+        if part_filename is not None and fallback_data is None:
+            fallback_data = body
+        pos = next_pos + 1
+    if fallback_data is not None:
+        return fallback_data
+    raise ValueError("Missing cover image file part")
+
+
+def _read_cover_upload_bytes(rfile, length: int, content_type: str) -> bytes:
+    raw = bytearray()
+    remaining = length
+    while remaining > 0:
+        chunk = rfile.read(min(65536, remaining))
+        if not chunk:
+            raise ValueError("Incomplete cover upload payload")
+        raw.extend(chunk)
+        remaining -= len(chunk)
+    data = bytes(raw)
+    base_ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    if base_ctype == "multipart/form-data":
+        boundary = _parse_multipart_boundary(content_type)
+        return _extract_multipart_cover(data, boundary)
+    if base_ctype in ("image/jpeg", "image/jpg", "image/png", "image/webp"):
+        return data
+    raise ValueError("Unsupported Content-Type for cover upload")
 
 
 def _validate_single_name(raw: object) -> str:
@@ -2598,9 +3139,13 @@ def make_handler(library: Library):
                     elif path == "/api/ui/browse":
                         rel = (qs.get("path") or [""])[0]
                         self.json_response(200, library.browse(rel, device_id=dev_param), compress=True)
+                    elif path == "/api/ui/search":
+                        q = (qs.get("q") or [""])[0]
+                        rel = (qs.get("path") or [""])[0]
+                        self.json_response(200, library.search(q, rel, device_id=dev_param), compress=True)
                     elif path == "/api/ui/cover":
                         rel = (qs.get("path") or [""])[0]
-                        body, mime, etag = library.covers.get_cover(rel)
+                        body, mime, etag = library.get_cover(rel)
                         if _etag_matches(self.headers.get("If-None-Match"), etag):
                             self.send_not_modified(etag, extra_headers={"Cache-Control": "private, max-age=86400"})
                             return
@@ -2616,11 +3161,7 @@ def make_handler(library: Library):
                     elif path == "/api/ui/file":
                         rel = (qs.get("path") or [""])[0]
                         download = (qs.get("download") or ["0"])[0] == "1"
-                        target = resolve_under_root(library.canonical, rel)
-                        phys = target.resolve(strict=True)
-                        if not phys.is_file():
-                            self.json_response(404, {"error": "Not a file"})
-                            return
+                        _, target, phys = library.resolve_file_target(rel)
                         ext = phys.suffix.lower()
                         ctype = _CONTENT_TYPES.get(ext) or mimetypes.guess_type(phys.name)[0] or "application/octet-stream"
                         disp_type = "attachment" if download else "inline"
@@ -2642,9 +3183,7 @@ def make_handler(library: Library):
                             return
                         page_raw = (qs.get("page") or ["0"])[0]
                         page_idx = int(page_raw)
-                        target = resolve_under_root(library.canonical, rel)
-                        phys = target.resolve(strict=True)
-                        res = read_comic_page(phys, page_idx)
+                        res = library.preview_comic_page(rel, page_idx)
                         if res is None:
                             self.json_response(404, {"error": "Preview page not found"})
                             return
@@ -2761,14 +3300,19 @@ def make_handler(library: Library):
                 if path == "/api/ui/devices":
                     dev_id = (qs.get("device") or qs.get("device_id") or [""])[0]
                     self.json_response(200, library.delete_device(dev_id))
+                elif path == "/api/ui/cover":
+                    rel = (qs.get("path") or [""])[0]
+                    self.json_response(200, library.delete_folder_cover(rel))
                 else:
                     self.json_response(404, {"error": "Not found"})
             except UnknownDeviceError as exc:
                 self.json_response(404, {"ok": False, "error": str(exc)})
             except DeviceConflictError as exc:
                 self.json_response(409, {"ok": False, "error": str(exc)})
-            except ValueError as exc:
-                self.json_response(400, {"ok": False, "error": str(exc)})
+            except (ValueError, FileNotFoundError) as exc:
+                msg = str(exc)
+                code = 404 if "not found" in msg.lower() else 400
+                self.json_response(code, {"ok": False, "error": msg})
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
@@ -2840,6 +3384,25 @@ def make_handler(library: Library):
                             device_id=str(dev_id) if dev_id is not None else None,
                         )
                         self.json_response(200, res)
+
+                    elif path == "/api/ui/cover":
+                        rel = (qs.get("path") or [""])[0]
+                        try:
+                            length = int(self.headers.get("Content-Length", "0"))
+                        except ValueError:
+                            self.json_response(400, {"error": "Invalid Content-Length"})
+                            return
+                        if length <= 0:
+                            self.close_connection = True
+                            self.json_response(400, {"error": "Empty or invalid cover upload body"})
+                            return
+                        if length > MAX_COVER_UPLOAD_BYTES:
+                            self.close_connection = True
+                            self.json_response(413, {"error": "Cover image exceeds 10 MiB maximum size"})
+                            return
+                        ctype = self.headers.get("Content-Type", "")
+                        cover_bytes = _read_cover_upload_bytes(self.rfile, length, ctype)
+                        self.json_response(200, library.set_folder_cover(rel, cover_bytes))
 
                     elif path == "/api/ui/upload":
                         try:

@@ -1,6 +1,7 @@
 """Safe cover extraction, thumbnail generation, and caching for LibrarySync Server."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import html
 import io
@@ -28,6 +29,7 @@ BOOK_EXTS = {
     ".pdf", ".epub", ".cbz", ".cbr", ".mobi", ".azw", ".azw3", ".djvu",
     ".fb2", ".txt", ".rtf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".webp",
 }
+CUSTOM_FOLDER_COVER_NAMES = (".cover.jpg", ".cover.jpeg", ".cover.png", ".cover.webp")
 COVER_IMAGE_NAMES = ("cover.jpg", "cover.jpeg", "cover.png", "cover.webp", "folder.jpg", "folder.png")
 MAX_IMAGE_BYTES = 24 * 1024 * 1024
 MAX_XML_BYTES = 2 * 1024 * 1024
@@ -528,15 +530,69 @@ def generate_svg_cover(title: str, badge: str, is_dir: bool = False) -> bytes:
     return svg.encode("utf-8")
 
 
+def find_custom_folder_cover(dir_path: Path, library_root: Path | None = None) -> Path | None:
+    """Return resolved path to .cover.{jpg,jpeg,png,webp} inside dir_path, if present."""
+    for custom_name in CUSTOM_FOLDER_COVER_NAMES:
+        cand = dir_path / custom_name
+        if not cand.is_file():
+            continue
+        try:
+            phys = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if library_root is not None and not phys.is_relative_to(library_root):
+            continue
+        return phys
+    return None
+
+
+def has_custom_folder_cover(dir_path: Path, library_root: Path | None = None) -> bool:
+    """Return True if dir_path has a custom .cover.{jpg,jpeg,png,webp} image."""
+    return find_custom_folder_cover(dir_path, library_root=library_root) is not None
+
+
 class CoverCache:
     """Thread-safe cover extractor & disk cache under cache_dir/covers/."""
 
-    def __init__(self, library_dir: Path, cache_dir: Path):
+    def __init__(
+        self,
+        library_dir: Path,
+        cache_dir: Path,
+        is_ignored: Callable[[str], bool] | None = None,
+    ):
         self.library_dir = library_dir.resolve()
         self.covers_dir = (cache_dir / "covers").resolve()
+        self._is_ignored = is_ignored
         self._lock = threading.Lock()
 
-    def _find_folder_source(self, folder: Path, depth: int = 0, seen: set[Path] | None = None) -> Path | None:
+    @staticmethod
+    def _path_prefix(norm_rel: str) -> str:
+        return hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()[:16]
+
+    def invalidate_path(self, rel_path: str) -> int:
+        """Remove any cached cover files for rel_path under cache_dir/covers/."""
+        norm = normalize_rel_path(rel_path)
+        prefix = self._path_prefix(norm) + "-"
+        removed = 0
+        with self._lock:
+            if not self.covers_dir.is_dir():
+                return 0
+            for p in self.covers_dir.iterdir():
+                if p.is_file() and p.name.startswith(prefix):
+                    try:
+                        p.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
+
+    def _find_folder_source(
+        self,
+        folder: Path,
+        depth: int = 0,
+        seen: set[Path] | None = None,
+        rel_prefix: str = "",
+    ) -> Path | None:
         if seen is None:
             seen = set()
         try:
@@ -547,6 +603,10 @@ class CoverCache:
             return None
         seen.add(real_dir)
 
+        custom = find_custom_folder_cover(folder, library_root=self.library_dir)
+        if custom is not None:
+            return custom
+
         try:
             entries = sorted(folder.iterdir(), key=lambda p: natural_sort_key(p.name))
         except OSError:
@@ -555,8 +615,11 @@ class CoverCache:
         by_lower = {p.name.lower(): p for p in entries if p.is_file()}
         for cand_name in COVER_IMAGE_NAMES:
             if cand_name in by_lower:
+                cand = by_lower[cand_name]
+                if self._is_ignored and self._is_ignored(rel_prefix + cand.name):
+                    continue
                 try:
-                    phys = by_lower[cand_name].resolve(strict=True)
+                    phys = cand.resolve(strict=True)
                     if phys.is_relative_to(self.library_dir):
                         return phys
                 except OSError:
@@ -564,6 +627,9 @@ class CoverCache:
 
         for child in entries:
             if child.name.startswith(".") or child.name.endswith(".sdr"):
+                continue
+            child_rel = rel_prefix + child.name
+            if self._is_ignored and self._is_ignored(child_rel):
                 continue
             try:
                 phys = child.resolve(strict=True)
@@ -578,8 +644,11 @@ class CoverCache:
             for child in entries:
                 if child.name.startswith(".") or child.name.endswith(".sdr"):
                     continue
+                child_rel = rel_prefix + child.name
+                if self._is_ignored and self._is_ignored(child_rel):
+                    continue
                 if child.is_dir():
-                    found = self._find_folder_source(child, depth + 1, seen)
+                    found = self._find_folder_source(child, depth + 1, seen, rel_prefix=child_rel + "/")
                     if found is not None:
                         return found
         return None
@@ -607,19 +676,24 @@ class CoverCache:
 
     def get_cover(self, rel_path: str) -> tuple[bytes, str, str]:
         """Return (body_bytes, content_type, etag) for a library file or folder."""
-        target = resolve_under_root(self.library_dir, rel_path)
+        norm = normalize_rel_path(rel_path)
+        if self._is_ignored and self._is_ignored(norm):
+            raise FileNotFoundError(f"Path not found: {norm}")
+        target = resolve_under_root(self.library_dir, norm)
         phys = target.resolve(strict=True)
         is_dir = phys.is_dir()
 
-        source_file: Path | None = self._find_folder_source(phys) if is_dir else phys
+        source_file: Path | None = self._find_folder_source(phys, rel_prefix=f"{norm}/") if is_dir else phys
         if source_file is not None:
             st = source_file.stat()
-            source_key = f"{rel_path}|{source_file}|{st.st_size}|{st.st_mtime_ns}|{CACHE_VERSION}|{int(HAS_PIL)}"
+            source_key = f"{norm}|{source_file}|{st.st_size}|{st.st_mtime_ns}|{CACHE_VERSION}|{int(HAS_PIL)}"
         else:
             st = phys.stat()
-            source_key = f"{rel_path}|empty|{st.st_mtime_ns}|{CACHE_VERSION}"
+            source_key = f"{norm}|empty|{st.st_mtime_ns}|{CACHE_VERSION}"
 
-        cache_id = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:32]
+        path_prefix = self._path_prefix(norm)
+        variant = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:16]
+        cache_id = f"{path_prefix}-{variant}"
 
         for ext, mime in _EXT_TO_MIME.items():
             cached = self.covers_dir / f"{cache_id}{ext}"

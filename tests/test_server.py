@@ -21,8 +21,11 @@ from librarysync_server.server import (
     FastHTTPServer,
     GiB,
     Library,
+    _is_ignored_rel,
+    _load_ignore_rules,
     atomic_json,
     make_handler,
+    normalize_ignore_paths,
 )
 
 # Minimal 1x1 PNG bytes
@@ -1068,6 +1071,429 @@ class LibrarySyncServerTest(unittest.TestCase):
             headers={"If-None-Match": hdrs_c["etag"]},
         )
         self.assertEqual(st_c304, 304)
+
+    def test_ignore_paths_settings_and_guards(self) -> None:
+        # Prepare extra folders/files to test exact path, basename, and glob rules
+        (self.lib_dir / "Archive").mkdir()
+        make_cbz(self.lib_dir / "Archive" / "Old.cbz", {"unique_archive.png": PNG_2X2})
+        (self.lib_dir / "Manga" / "private_notes").mkdir()
+        (self.lib_dir / "Manga" / "private_notes" / "secret.txt").write_text("secret", encoding="utf-8")
+        (self.lib_dir / "Drafts").mkdir()
+        (self.lib_dir / "Drafts" / "wip.txt").write_text("wip", encoding="utf-8")
+        (self.lib_dir / "Manga" / "scratch.tmp").write_text("tmp", encoding="utf-8")
+
+        # Warm up manifest cache first to verify settings update invalidates cache immediately
+        st_pre, _, raw_pre = self._req("GET", "/v1/manifest", token=self.token)
+        self.assertEqual(st_pre, 200)
+        pre_manifest = json.loads(raw_pre)
+        pre_paths = {f["path"] for f in pre_manifest["files"]}
+        self.assertIn("Archive/Old.cbz", pre_paths)
+        self.assertIn("Manga/Extras/Guide.epub", pre_paths)
+        self.assertIn("Manga/private_notes/secret.txt", pre_paths)
+        self.assertIn("Drafts/wip.txt", pre_paths)
+        old_sha = next(f["sha256"] for f in pre_manifest["files"] if f["path"] == "Archive/Old.cbz")
+
+        # Reject invalid/traversal ignore_paths
+        for bad in (["../escape"], ["/etc/passwd"], ["Manga\\Extras"], ["a/../b"], ["."]):
+            st_bad, _, _ = self._req(
+                "POST",
+                "/api/ui/settings",
+                token=self.token,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"ignore_paths": bad}).encode(),
+            )
+            self.assertEqual(st_bad, 400, f"Expected 400 for bad ignore_paths {bad}")
+
+        # Update ignore_paths via POST /api/ui/settings (list with duplicates/trailing slash)
+        st_set, _, set_raw = self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({
+                "ignore_paths": [
+                    "Archive/",
+                    "Manga/Extras",
+                    "private_notes",
+                    "Drafts/*",
+                    "*.tmp",
+                    "Archive",
+                ],
+            }).encode(),
+        )
+        self.assertEqual(st_set, 200, set_raw)
+        ov = json.loads(set_raw)
+        self.assertEqual(
+            ov["ignore_paths"],
+            ["Archive", "Manga/Extras", "private_notes", "Drafts/*", "*.tmp"],
+        )
+
+        # Verify persisted at top-level of server.json and returned by GET /api/ui/overview
+        saved_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_cfg["ignore_paths"], ov["ignore_paths"])
+        st_ov, _, ov_raw = self._req("GET", "/api/ui/overview", token=self.token)
+        self.assertEqual(st_ov, 200)
+        self.assertEqual(json.loads(ov_raw)["ignore_paths"], ov["ignore_paths"])
+
+        # /api/ui/browse at root hides Archive and shows Drafts with 0 files and Manga with only 2 cbz files
+        st_b, _, b_raw = self._req("GET", "/api/ui/browse", token=self.token)
+        self.assertEqual(st_b, 200)
+        browse_root = json.loads(b_raw)
+        by_name = {item["name"]: item for item in browse_root["items"]}
+        self.assertNotIn("Archive", by_name)
+        self.assertIn("Manga", by_name)
+        self.assertEqual(by_name["Manga"]["files"], 2)  # Vol01.cbz + Vol02.cbz only
+        self.assertIn("Drafts", by_name)
+        self.assertEqual(by_name["Drafts"]["files"], 0)
+
+        # /api/ui/browse inside Manga hides Extras and private_notes
+        st_bm, _, bm_raw = self._req("GET", "/api/ui/browse?path=Manga", token=self.token)
+        self.assertEqual(st_bm, 200)
+        manga_names = {item["name"] for item in json.loads(bm_raw)["items"]}
+        self.assertEqual(manga_names, {"Vol01.cbz", "Vol02.cbz"})
+
+        # /api/ui/browse on an ignored folder returns 404
+        st_b_ign, _, _ = self._req("GET", "/api/ui/browse?path=Archive", token=self.token)
+        self.assertEqual(st_b_ign, 404)
+
+        # /v1/manifest immediately excludes all ignored files and /v1/files/<old_sha> returns 404
+        st_m, _, m_raw = self._req("GET", "/v1/manifest", token=self.token)
+        self.assertEqual(st_m, 200)
+        m_paths = {f["path"] for f in json.loads(m_raw)["files"]}
+        self.assertEqual(
+            m_paths,
+            {"Dune.epub", "Manga/Vol01.cbz", "Manga/Vol02.cbz", "Notes <script>.txt"},
+        )
+        st_v1f, _, _ = self._req("GET", f"/v1/files/{old_sha}", token=self.token)
+        self.assertEqual(st_v1f, 404)
+
+        # Direct /api/ui/file, /api/ui/cover, /api/ui/preview return 404 for ignored paths
+        for blocked_path in (
+            "Archive",
+            "Archive/Old.cbz",
+            "Manga/Extras/Guide.epub",
+            "Manga/private_notes/secret.txt",
+            "Drafts/wip.txt",
+        ):
+            st_cov, _, _ = self._req("GET", f"/api/ui/cover?path={blocked_path}", token=self.token)
+            self.assertEqual(st_cov, 404, f"Expected 404 cover for {blocked_path}")
+            if blocked_path != "Archive":
+                st_f, _, _ = self._req("GET", f"/api/ui/file?path={blocked_path}", token=self.token)
+                self.assertEqual(st_f, 404, f"Expected 404 file for {blocked_path}")
+                st_p, _, _ = self._req("GET", f"/api/ui/preview?path={blocked_path}&info=1", token=self.token)
+                self.assertEqual(st_p, 404, f"Expected 404 preview for {blocked_path}")
+
+        with self.assertRaises(FileNotFoundError):
+            self.library.covers.get_cover("Archive/Old.cbz")
+
+        # Non-ignored files still work
+        st_ok, _, _ = self._req("GET", "/api/ui/file?path=Dune.epub", token=self.token)
+        self.assertEqual(st_ok, 200)
+        st_ok_cov, _, _ = self._req("GET", "/api/ui/cover?path=Dune.epub", token=self.token)
+        self.assertEqual(st_ok_cov, 200)
+
+        # Upload / mkdir / move / select guards reject targeting ignored paths
+        st_mk, _, _ = self._req(
+            "POST",
+            "/api/ui/mkdir",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"path": "Archive", "name": "Sub"}).encode(),
+        )
+        self.assertEqual(st_mk, 400)
+
+        st_mk2, _, _ = self._req(
+            "POST",
+            "/api/ui/mkdir",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"path": "Manga", "name": "private_notes"}).encode(),
+        )
+        self.assertEqual(st_mk2, 400)
+
+        st_up, _, _ = self._req(
+            "POST",
+            "/api/ui/upload",
+            token=self.token,
+            headers={
+                "X-Upload-Path": "Archive",
+                "X-Upload-Filename": "Blocked.txt",
+                "Content-Type": "application/octet-stream",
+            },
+            body=b"blocked",
+        )
+        self.assertEqual(st_up, 400)
+
+        st_mv1, _, _ = self._req(
+            "POST",
+            "/api/ui/move",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"src": "Archive/Old.cbz", "dst_dir": ""}).encode(),
+        )
+        self.assertEqual(st_mv1, 400)
+
+        st_mv2, _, _ = self._req(
+            "POST",
+            "/api/ui/move",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"src": "Dune.epub", "dst_dir": "Archive"}).encode(),
+        )
+        self.assertEqual(st_mv2, 400)
+
+        st_sel, _, _ = self._req(
+            "POST",
+            "/api/ui/select",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"action": "add", "path": "Archive"}).encode(),
+        )
+        self.assertEqual(st_sel, 400)
+
+        # Updating ignore_paths via newline-separated string clears or replaces rules
+        st_str, _, str_raw = self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ignore_paths": "# comment\n\nManga/Extras\n"}).encode(),
+        )
+        self.assertEqual(st_str, 200)
+        self.assertEqual(json.loads(str_raw)["ignore_paths"], ["Manga/Extras"])
+
+    def test_librarysyncignore_file_and_matching(self) -> None:
+        self.assertEqual(normalize_ignore_paths(" # c\nArchive/\n\nArchive\n*.tmp\n"), ["Archive", "*.tmp"])
+        self.assertTrue(_is_ignored_rel("a/private_notes", ["private_notes"]))
+        self.assertTrue(_is_ignored_rel("a/private_notes/book.epub", ["private_notes"]))
+        self.assertFalse(_is_ignored_rel("a/private_notes_2/book.epub", ["private_notes"]))
+
+        # Prime manifest cache before creating .librarysyncignore
+        st_pre, _, pre_raw = self._req("GET", "/v1/manifest", token=self.token)
+        self.assertEqual(st_pre, 200)
+        self.assertEqual(json.loads(pre_raw)["total_files"], 6)
+
+        # Add .librarysyncignore with comments, blank lines, relative path, and glob
+        (self.lib_dir / "Private").mkdir()
+        make_epub(self.lib_dir / "Private" / "Secret.epub", PNG_1X1)
+        ignore_file = self.lib_dir / ".librarysyncignore"
+        ignore_file.write_text(
+            "# Exclude private and extras\n"
+            "\n"
+            "Private\n"
+            "Manga/Extras\n"
+            "*.txt\n",
+            encoding="utf-8",
+        )
+
+        rules = _load_ignore_rules(self.library.config, self.lib_dir)
+        self.assertEqual(rules, ["Private", "Manga/Extras", "*.txt"])
+
+        # Immediately excluded from /v1/manifest, /api/ui/browse, /api/ui/file, /api/ui/cover
+        st_m, _, m_raw = self._req("GET", "/v1/manifest", token=self.token)
+        self.assertEqual(st_m, 200)
+        m_paths = {f["path"] for f in json.loads(m_raw)["files"]}
+        self.assertEqual(m_paths, {"Dune.epub", "Manga/Vol01.cbz", "Manga/Vol02.cbz"})
+
+        st_b, _, b_raw = self._req("GET", "/api/ui/browse", token=self.token)
+        self.assertEqual(st_b, 200)
+        b_items = {it["name"]: it for it in json.loads(b_raw)["items"]}
+        self.assertNotIn("Private", b_items)
+        self.assertNotIn("Notes <script>.txt", b_items)
+        self.assertEqual(b_items["Manga"]["files"], 2)
+
+        self.assertEqual(self._req("GET", "/api/ui/file?path=Private/Secret.epub", token=self.token)[0], 404)
+        self.assertEqual(self._req("GET", "/api/ui/cover?path=Private/Secret.epub", token=self.token)[0], 404)
+        self.assertEqual(self._req("GET", "/api/ui/file?path=Manga/Extras/Guide.epub", token=self.token)[0], 404)
+
+        # Deleting .librarysyncignore restores visibility immediately
+        ignore_file.unlink()
+        st_m2, _, m2_raw = self._req("GET", "/v1/manifest", token=self.token)
+        self.assertEqual(st_m2, 200)
+        self.assertEqual(json.loads(m2_raw)["total_files"], 7)
+
+    def test_custom_folder_cover_upload_etag_and_delete(self) -> None:
+        # Create a secondary device token to verify 403 on cover mutations
+        st_dev, _, dev_raw = self._req(
+            "POST",
+            "/api/ui/devices",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"name": "Child Reader"}).encode(),
+        )
+        self.assertEqual(st_dev, 200)
+        dev_tok = json.loads(dev_raw)["token"]
+
+        # Warm auto cover for Manga and record its initial ETag and bytes
+        st_auto, hdrs_auto, auto_body = self._req("GET", "/api/ui/cover?path=Manga", token=self.token)
+        self.assertEqual(st_auto, 200)
+        auto_etag = hdrs_auto["etag"]
+
+        # Device token must get 403 on POST and DELETE /api/ui/cover
+        st_403_post, _, _ = self._req(
+            "POST",
+            "/api/ui/cover?path=Manga",
+            token=dev_tok,
+            headers={"Content-Type": "image/png"},
+            body=PNG_1X1,
+        )
+        self.assertEqual(st_403_post, 403)
+        st_403_del, _, _ = self._req("DELETE", "/api/ui/cover?path=Manga", token=dev_tok)
+        self.assertEqual(st_403_del, 403)
+
+        # Invalid image payloads and invalid targets return 400
+        st_bad_magic, _, _ = self._req(
+            "POST",
+            "/api/ui/cover?path=Manga",
+            token=self.token,
+            headers={"Content-Type": "image/png"},
+            body=b"not a real png",
+        )
+        self.assertEqual(st_bad_magic, 400)
+
+        st_bad_ct, _, _ = self._req(
+            "POST",
+            "/api/ui/cover?path=Manga",
+            token=self.token,
+            headers={"Content-Type": "text/plain"},
+            body=PNG_1X1,
+        )
+        self.assertEqual(st_bad_ct, 400)
+
+        st_not_dir, _, _ = self._req(
+            "POST",
+            "/api/ui/cover?path=Dune.epub",
+            token=self.token,
+            headers={"Content-Type": "image/png"},
+            body=PNG_1X1,
+        )
+        self.assertEqual(st_not_dir, 400)
+
+        # Upload custom PNG cover (PNG_2X2 is distinct from Manga's auto-inherited PNG_1X1 cover)
+        st_up1, _, up1_raw = self._req(
+            "POST",
+            "/api/ui/cover?path=Manga",
+            token=self.token,
+            headers={"Content-Type": "image/png"},
+            body=PNG_2X2,
+        )
+        self.assertEqual(st_up1, 200, up1_raw)
+        self.assertTrue(json.loads(up1_raw)["has_custom_cover"])
+        self.assertTrue((self.lib_dir / "Manga" / ".cover.png").is_file())
+
+        # GET /api/ui/cover immediately returns custom cover with updated ETag
+        st_c1, hdrs_c1, c1_body = self._req("GET", "/api/ui/cover?path=Manga", token=self.token)
+        self.assertEqual(st_c1, 200)
+        self.assertNotEqual(hdrs_c1["etag"], auto_etag)
+        self.assertNotEqual(c1_body, auto_body)
+
+        # browse() reports has_custom_cover=True and neither browse() nor /v1/manifest leak .cover.png
+        st_b, _, b_raw = self._req("GET", "/api/ui/browse", token=self.token)
+        self.assertEqual(st_b, 200)
+        manga_entry = next(it for it in json.loads(b_raw)["items"] if it["path"] == "Manga")
+        self.assertTrue(manga_entry["has_custom_cover"])
+
+        st_bm, _, bm_raw = self._req("GET", "/api/ui/browse?path=Manga", token=self.token)
+        self.assertEqual(st_bm, 200)
+        self.assertFalse(any(it["name"].startswith(".cover") for it in json.loads(bm_raw)["items"]))
+
+        st_m, _, m_raw = self._req("GET", "/v1/manifest", token=self.token)
+        self.assertEqual(st_m, 200)
+        self.assertFalse(any(".cover" in f["path"] for f in json.loads(m_raw)["files"]))
+
+        # Replace with a multipart/form-data JPEG cover; older .cover.png is removed
+        fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        boundary = b"----TestCoverBoundary123"
+        mp_body = (
+            b"--" + boundary + b"\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="custom.jpg"\r\n'
+            b"Content-Type: image/jpeg\r\n\r\n"
+            + fake_jpg
+            + b"\r\n--" + boundary + b"--\r\n"
+        )
+        st_up2, _, up2_raw = self._req(
+            "POST",
+            "/api/ui/cover?path=Manga",
+            token=self.token,
+            headers={"Content-Type": "multipart/form-data; boundary=" + boundary.decode()},
+            body=mp_body,
+        )
+        self.assertEqual(st_up2, 200, up2_raw)
+        self.assertTrue((self.lib_dir / "Manga" / ".cover.jpg").is_file())
+        self.assertFalse((self.lib_dir / "Manga" / ".cover.png").exists())
+        st_c2, hdrs_c2, _ = self._req("GET", "/api/ui/cover?path=Manga", token=self.token)
+        self.assertEqual(st_c2, 200)
+        self.assertNotEqual(hdrs_c2["etag"], hdrs_c1["etag"])
+
+        # DELETE /api/ui/cover removes custom cover and reverts to auto cover
+        st_del, _, del_raw = self._req("DELETE", "/api/ui/cover?path=Manga", token=self.token)
+        self.assertEqual(st_del, 200, del_raw)
+        self.assertFalse(json.loads(del_raw)["has_custom_cover"])
+        self.assertFalse((self.lib_dir / "Manga" / ".cover.jpg").exists())
+
+        st_rev, hdrs_rev, rev_body = self._req("GET", "/api/ui/cover?path=Manga", token=self.token)
+        self.assertEqual(st_rev, 200)
+        self.assertNotEqual(hdrs_rev["etag"], hdrs_c2["etag"])
+        self.assertEqual(rev_body, auto_body)
+        self.assertEqual(hdrs_rev["etag"].rsplit("-", 2)[0], auto_etag.rsplit("-", 2)[0])
+
+        st_b2, _, b2_raw = self._req("GET", "/api/ui/browse", token=self.token)
+        self.assertEqual(st_b2, 200)
+        manga_entry2 = next(it for it in json.loads(b2_raw)["items"] if it["path"] == "Manga")
+        self.assertFalse(manga_entry2["has_custom_cover"])
+
+    def test_recursive_search_multi_token_scope_and_ignore(self) -> None:
+        (self.lib_dir / "Archive").mkdir()
+        make_epub(self.lib_dir / "Archive" / "Guide Hidden.epub", PNG_1X1)
+        self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"ignore_paths": ["Archive"]}).encode(),
+        )
+
+        # Multi-token recursive search from root matches Manga/Extras/Guide.epub (not ignored Archive/Guide Hidden.epub)
+        st, _, raw = self._req("GET", "/api/ui/search?q=manga%20guide", token=self.token)
+        self.assertEqual(st, 200)
+        res = json.loads(raw)
+        self.assertEqual(res["scope"], "")
+        self.assertFalse(res["truncated"])
+        paths = [it["path"] for it in res["items"]]
+        self.assertEqual(paths, ["Manga/Extras/Guide.epub"])
+        item = res["items"][0]
+        self.assertEqual(item["parent_dir"], "Manga/Extras")
+        self.assertTrue(item["previewable"])
+        self.assertTrue(item["has_cover"])
+        self.assertIn(item["sync_state"], ("selected", "partial", "unselected"))
+
+        # Search matching folders and files recursively
+        st_ext, _, ext_raw = self._req("GET", "/api/ui/search?q=extras", token=self.token)
+        self.assertEqual(st_ext, 200)
+        ext_paths = [it["path"] for it in json.loads(ext_raw)["items"]]
+        self.assertIn("Manga/Extras", ext_paths)
+        self.assertIn("Manga/Extras/Guide.epub", ext_paths)
+        self.assertIn("Manga/Extras/Artbook.txt", ext_paths)
+
+        # Scoped search inside Manga excludes root Dune.epub
+        st_sc, _, sc_raw = self._req("GET", "/api/ui/search?q=dune&path=Manga", token=self.token)
+        self.assertEqual(st_sc, 200)
+        self.assertEqual(json.loads(sc_raw)["items"], [])
+
+        # Scoped search inside Manga finds Manga/Vol01.cbz
+        st_sc2, _, sc2_raw = self._req("GET", "/api/ui/search?q=vol01&path=Manga", token=self.token)
+        self.assertEqual(st_sc2, 200)
+        self.assertEqual([it["path"] for it in json.loads(sc2_raw)["items"]], ["Manga/Vol01.cbz"])
+
+        # Ignored folder never appears in search
+        st_ign, _, ign_raw = self._req("GET", "/api/ui/search?q=hidden", token=self.token)
+        self.assertEqual(st_ign, 200)
+        self.assertEqual(json.loads(ign_raw)["items"], [])
+
+        # Empty query returns empty list
+        st_empty, _, empty_raw = self._req("GET", "/api/ui/search?q=%20%20", token=self.token)
+        self.assertEqual(st_empty, 200)
+        self.assertEqual(json.loads(empty_raw)["items"], [])
 
 
 if __name__ == "__main__":

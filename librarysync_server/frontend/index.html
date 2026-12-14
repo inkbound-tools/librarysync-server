@@ -26,21 +26,21 @@
       </div>
       <div class="row">
         <select id="lang-select-login" class="sm" aria-label="Language">
-          <option value="en">EN</option>
-          <option value="it">IT</option>
-          <option value="es">ES</option>
-          <option value="fr">FR</option>
-          <option value="de">DE</option>
-          <option value="pt">PT</option>
-          <option value="ja">JA</option>
+          <option value="en">🇬🇧 EN</option>
+          <option value="it">🇮🇹 IT</option>
+          <option value="es">🇪🇸 ES</option>
+          <option value="fr">🇫🇷 FR</option>
+          <option value="de">🇩🇪 DE</option>
+          <option value="pt">🇵🇹 PT</option>
+          <option value="ja">🇯🇵 JA</option>
         </select>
-        <button id="btn-theme-login" type="button" class="sm" data-i18n="common.theme">Theme</button>
+        <button id="btn-theme-login" type="button" class="sm"><span class="ico" data-icon="theme"></span><span data-i18n="common.theme">Theme</span></button>
       </div>
     </div>
     <p class="muted" style="margin-top:0" data-i18n="auth.subtitle">Enter your server Access Token to browse your library, manage e-reader sync selection, and pair KOReader.</p>
     <form id="auth-form" class="row">
       <input id="token-input" type="password" placeholder="Access token" data-i18n-placeholder="auth.placeholder" autocomplete="current-password" class="grow" required>
-      <button type="submit" class="primary" data-i18n="auth.unlock">Unlock</button>
+      <button type="submit" class="primary"><span class="ico" data-icon="key"></span><span data-i18n="auth.unlock">Unlock</span></button>
     </form>
     <div id="auth-error" class="msg err hidden"></div>
     <details class="token-help">
@@ -74,20 +74,20 @@
           <span id="hdr-version" class="pill">v1.1.0</span>
         </div>
         <div class="row">
-          <button id="btn-pairing" type="button" class="sm" data-i18n="hdr.pairing">KOReader Pairing</button>
-          <button id="btn-sidecars" type="button" class="sm"><span data-i18n="hdr.sidecars">.sdr Backups</span> <span id="sidecar-badge" class="pill" style="padding:1px 6px">0</span></button>
-          <button id="btn-settings" type="button" class="sm" data-i18n="hdr.settings">Settings</button>
+          <button id="btn-pairing" type="button" class="sm"><span class="ico" data-icon="qr"></span><span data-i18n="hdr.pairing">KOReader Pairing</span></button>
+          <button id="btn-sidecars" type="button" class="sm"><span class="ico" data-icon="archive"></span><span data-i18n="hdr.sidecars">.sdr Backups</span> <span id="sidecar-badge" class="pill" style="padding:1px 6px">0</span></button>
+          <button id="btn-settings" type="button" class="sm"><span class="ico" data-icon="settings"></span><span data-i18n="hdr.settings">Settings</span></button>
           <select id="lang-select-app" class="sm" aria-label="Language">
-            <option value="en">EN</option>
-            <option value="it">IT</option>
-            <option value="es">ES</option>
-            <option value="fr">FR</option>
-            <option value="de">DE</option>
-            <option value="pt">PT</option>
-            <option value="ja">JA</option>
+            <option value="en">🇬🇧 EN</option>
+            <option value="it">🇮🇹 IT</option>
+            <option value="es">🇪🇸 ES</option>
+            <option value="fr">🇫🇷 FR</option>
+            <option value="de">🇩🇪 DE</option>
+            <option value="pt">🇵🇹 PT</option>
+            <option value="ja">🇯🇵 JA</option>
           </select>
-          <button id="btn-theme" type="button" class="sm" data-i18n="common.theme">Theme</button>
-          <button id="btn-logout" type="button" class="sm" data-i18n="hdr.lock">Lock</button>
+          <button id="btn-theme" type="button" class="sm"><span class="ico" data-icon="theme"></span><span data-i18n="common.theme">Theme</span></button>
+          <button id="btn-logout" type="button" class="sm"><span class="ico" data-icon="lock"></span><span data-i18n="hdr.lock">Lock</span></button>
         </div>
       </div>
 
@@ -115,19 +115,13 @@
     </div>
 
     <div class="card">
-      <div class="row between" style="margin-bottom:10px">
-        <div id="breadcrumbs" class="breadcrumbs"></div>
-        <div class="row">
-          <button id="btn-open-upload" type="button" class="primary sm" data-i18n="toolbar.upload">+ Upload</button>
-          <button id="btn-open-mkdir" type="button" class="sm" data-i18n="toolbar.mkdir">+ Folder</button>
-          <button id="btn-select-all" type="button" class="sm" data-i18n="toolbar.selectAll">Select Entire Library</button>
-          <button id="btn-clear-all" type="button" class="sm" data-i18n="toolbar.clearAll">Clear Selection</button>
-          <button id="btn-refresh" type="button" class="sm" data-i18n="toolbar.refresh">Refresh</button>
+      <div class="card-top-bar">
+        <div class="search-wrap">
+          <span class="ico muted" data-icon="search"></span>
+          <input id="search-input" type="search" placeholder="Search titles or folders..." data-i18n-placeholder="toolbar.search" autocomplete="off">
+          <span id="search-scope-tag" class="search-scope-tag" data-i18n="search.scopeRoot">All Library</span>
+          <button id="btn-clear-search" type="button" class="xs search-clear hidden" data-i18n-title="common.clear" title="Clear"><span class="ico" data-icon="x"></span></button>
         </div>
-      </div>
-
-      <div class="row between">
-        <input id="search-input" type="search" placeholder="Search titles or folders..." data-i18n-placeholder="toolbar.search" class="grow">
         <div class="row">
           <div class="seg" id="filter-scope">
             <button type="button" data-scope="all" class="active" data-i18n="scope.all">All</button>
@@ -143,9 +137,23 @@
             <option value="image" data-i18n="fmt.image">Images</option>
           </select>
           <div class="seg" id="view-toggle">
-            <button type="button" data-view="grid" class="active" data-i18n="view.grid">Grid</button>
-            <button type="button" data-view="list" data-i18n="view.list">List</button>
+            <button type="button" data-view="grid" class="active"><span class="ico" data-icon="grid"></span><span data-i18n="view.grid">Grid</span></button>
+            <button type="button" data-view="list"><span class="ico" data-icon="list"></span><span data-i18n="view.list">List</span></button>
           </div>
+        </div>
+      </div>
+
+      <div class="nav-bar">
+        <div class="nav-left">
+          <button id="btn-up" type="button" class="sm btn-up hidden"><span class="ico" data-icon="arrow-left"></span><span data-i18n="nav.up">Up</span></button>
+          <div id="breadcrumbs" class="breadcrumbs"></div>
+        </div>
+        <div class="row">
+          <button id="btn-open-upload" type="button" class="primary sm"><span class="ico" data-icon="upload"></span><span data-i18n="toolbar.upload">Upload</span></button>
+          <button id="btn-open-mkdir" type="button" class="sm"><span class="ico" data-icon="folder-plus"></span><span data-i18n="toolbar.mkdir">Folder</span></button>
+          <button id="btn-select-all" type="button" class="sm"><span class="ico" data-icon="check-square"></span><span data-i18n="toolbar.selectAll">Select All</span></button>
+          <button id="btn-clear-all" type="button" class="sm"><span class="ico" data-icon="square-x"></span><span data-i18n="toolbar.clearAll">Clear</span></button>
+          <button id="btn-refresh" type="button" class="sm"><span class="ico" data-icon="refresh"></span><span data-i18n="toolbar.refresh">Refresh</span></button>
         </div>
       </div>
 
@@ -159,8 +167,8 @@
 <div id="modal-add-device" class="modal-backdrop hidden">
   <div class="modal" style="max-width:560px">
     <div class="modal-head">
-      <h2 data-i18n="dev.addTitle">Add Family E-Reader</h2>
-      <button type="button" class="sm" data-close="modal-add-device" data-i18n="common.close">Close</button>
+      <h2><span class="ico" data-icon="plus"></span><span data-i18n="dev.addTitle">Add Family E-Reader</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-add-device" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <form id="add-device-form">
@@ -185,7 +193,7 @@
           </label>
         </div>
         <div id="add-dev-msg" class="msg hidden"></div>
-        <div class="row" style="justify-content:flex-end;margin-top:16px">
+        <div class="modal-foot">
           <button type="button" data-close="modal-add-device" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="primary" data-i18n="dev.create">Create Device</button>
         </div>
@@ -198,8 +206,8 @@
 <div id="modal-settings" class="modal-backdrop hidden">
   <div class="modal">
     <div class="modal-head">
-      <h2 data-i18n="settings.title">Device &amp; Storage Settings</h2>
-      <button type="button" class="sm" data-close="modal-settings" data-i18n="common.close">Close</button>
+      <h2><span class="ico" data-icon="settings"></span><span data-i18n="settings.title">Device &amp; Storage Settings</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-settings" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <form id="settings-form">
@@ -223,20 +231,26 @@
             <input id="set-parallel" type="number" min="1" max="8" step="1" required>
           </label>
         </div>
-        <div class="row between" style="margin-top:16px">
+        <label class="field" style="margin-top:12px">
+          <span data-i18n="settings.ignorePaths">Ignored folders / paths (one per line)</span>
+          <textarea id="set-ignore-paths" class="mono" rows="3" placeholder="e.g. Archive&#10;Comics/Drafts&#10;*.tmp" data-i18n-placeholder="settings.ignorePlaceholder"></textarea>
+          <span class="muted" style="font-weight:400;font-size:.78rem" data-i18n="settings.ignoreHint">Excluded from library browsing, covers, and e-reader sync. A .librarysyncignore file in your library folder is also supported.</span>
+        </label>
+        <div id="settings-msg" class="msg hidden"></div>
+        <div id="rotated-token-box" class="codebox hidden">
+          <div class="muted" data-i18n="settings.rotatedLabel">New Token:</div>
+          <div id="rotated-token-val" class="mono"></div>
+        </div>
+        <div class="modal-foot">
           <div class="row">
             <button id="btn-rotate-token" type="button" class="danger sm" data-i18n="settings.rotateMaster">Rotate Master Token</button>
             <span id="rotate-token-hint" class="muted">Invalidates old token immediately</span>
           </div>
           <div class="row">
             <button id="btn-delete-device" type="button" class="danger sm hidden" data-i18n="dev.deleteBtn">Delete Device</button>
+            <button type="button" data-close="modal-settings" data-i18n="common.cancel">Cancel</button>
             <button type="submit" class="primary" data-i18n="settings.save">Save Settings</button>
           </div>
-        </div>
-        <div id="settings-msg" class="msg hidden"></div>
-        <div id="rotated-token-box" class="codebox hidden">
-          <div class="muted" data-i18n="settings.rotatedLabel">New Token:</div>
-          <div id="rotated-token-val" class="mono"></div>
         </div>
       </form>
     </div>
@@ -248,10 +262,10 @@
   <div class="modal">
     <div class="modal-head">
       <div class="row">
-        <h2 data-i18n="pair.title">Pair KOReader (librarysync.koplugin)</h2>
+        <h2><span class="ico" data-icon="qr"></span><span data-i18n="pair.title">Pair KOReader (librarysync.koplugin)</span></h2>
         <span id="pair-device-pill" class="pill accent"></span>
       </div>
-      <button type="button" class="sm" data-close="modal-pairing" data-i18n="common.close">Close</button>
+      <button type="button" class="sm icon-btn" data-close="modal-pairing" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <div class="row" style="margin-bottom:10px">
@@ -264,13 +278,13 @@
       </ol>
       <div class="muted"><span data-i18n="pair.urls">Server URLs:</span> <span id="pair-urls" class="mono"></span></div>
       <div class="codebox mono" id="pair-code">Loading...</div>
-      <div class="row between">
-        <div class="row">
-          <button id="btn-copy-pair" type="button" class="primary sm" data-i18n="pair.copy">Copy lsync:// code</button>
-          <button id="btn-dl-client" type="button" class="sm" data-i18n="pair.dlClient">Download client.json</button>
-          <span id="pair-msg" class="muted"></span>
-        </div>
+      <div class="modal-foot">
         <button id="btn-pair-rotate" type="button" class="danger sm" data-i18n="pair.rotateSync">Rotate Sync Token</button>
+        <div class="row">
+          <span id="pair-msg" class="muted"></span>
+          <button id="btn-dl-client" type="button" class="sm"><span class="ico" data-icon="download"></span><span data-i18n="pair.dlClient">Download client.json</span></button>
+          <button id="btn-copy-pair" type="button" class="primary sm" data-i18n="pair.copy">Copy lsync:// code</button>
+        </div>
       </div>
     </div>
   </div>
@@ -281,10 +295,10 @@
   <div class="modal">
     <div class="modal-head">
       <div class="row">
-        <h2 data-i18n="sdr.title">.sdr Reading Notes Backups</h2>
+        <h2><span class="ico" data-icon="archive"></span><span data-i18n="sdr.title">.sdr Reading Notes Backups</span></h2>
         <span id="sidecars-device-pill" class="pill accent"></span>
       </div>
-      <button type="button" class="sm" data-close="modal-sidecars" data-i18n="common.close">Close</button>
+      <button type="button" class="sm icon-btn" data-close="modal-sidecars" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body" id="sidecars-body">
       <p class="muted" data-i18n="sdr.loading">Loading backups...</p>
@@ -296,8 +310,8 @@
 <div id="modal-upload" class="modal-backdrop hidden">
   <div class="modal" style="max-width:560px">
     <div class="modal-head">
-      <h2 data-i18n="up.title">Upload Books or Comics</h2>
-      <button type="button" class="sm" data-close="modal-upload" data-i18n="common.close">Close</button>
+      <h2><span class="ico" data-icon="upload"></span><span data-i18n="up.title">Upload Books or Comics</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-upload" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <div class="muted" style="margin-bottom:10px"><span data-i18n="up.dest">Destination folder:</span> <span id="upload-target-dir" class="mono">/</span></div>
@@ -326,8 +340,8 @@
 <div id="modal-mkdir" class="modal-backdrop hidden">
   <div class="modal" style="max-width:440px">
     <div class="modal-head">
-      <h2 data-i18n="mkdir.title">Create New Folder</h2>
-      <button type="button" class="sm" data-close="modal-mkdir" data-i18n="common.cancel">Cancel</button>
+      <h2><span class="ico" data-icon="folder-plus"></span><span data-i18n="mkdir.title">Create New Folder</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-mkdir" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <form id="mkdir-form">
@@ -336,7 +350,7 @@
           <input id="mkdir-name" type="text" placeholder="e.g. Sci-Fi" data-i18n-placeholder="mkdir.placeholder" required>
         </label>
         <div id="mkdir-msg" class="msg hidden"></div>
-        <div class="row" style="justify-content:flex-end;margin-top:14px">
+        <div class="modal-foot">
           <button type="button" data-close="modal-mkdir" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="primary" data-i18n="mkdir.submit">Create Folder</button>
         </div>
@@ -349,8 +363,8 @@
 <div id="modal-move" class="modal-backdrop hidden">
   <div class="modal" style="max-width:480px">
     <div class="modal-head">
-      <h2 data-i18n="move.title">Move Item</h2>
-      <button type="button" class="sm" data-close="modal-move" data-i18n="common.cancel">Cancel</button>
+      <h2><span class="ico" data-icon="move"></span><span data-i18n="move.title">Move Item</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-move" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <form id="move-form">
@@ -362,11 +376,44 @@
           <input id="move-dst-input" type="text" placeholder="e.g. Manga/Extras (empty = /)" data-i18n-placeholder="move.placeholder">
         </label>
         <div id="move-msg" class="msg hidden"></div>
-        <div class="row" style="justify-content:flex-end;margin-top:14px">
+        <div class="modal-foot">
           <button type="button" data-close="modal-move" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="primary" data-i18n="move.submit">Move Here</button>
         </div>
       </form>
+    </div>
+  </div>
+</div>
+
+<!-- Custom Folder Cover Modal -->
+<div id="modal-cover" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:540px">
+    <div class="modal-head">
+      <h2><span class="ico" data-icon="image"></span><span data-i18n="cover.title">Folder Cover</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-cover" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <div class="muted" style="margin-bottom:12px"><span data-i18n="cover.folder">Folder:</span> <span id="cover-target-label" class="mono"></span></div>
+      <div class="cover-editor-grid">
+        <div class="cover-preview-box">
+          <img id="cover-preview-img" alt="Folder cover preview">
+        </div>
+        <div>
+          <div id="cover-drop" class="upload-drop">
+            <div style="font-weight:600;margin-bottom:4px" data-i18n="cover.dropHint">Drop an image here or click to choose (JPG, PNG, WebP · max 10 MiB)</div>
+            <input id="cover-file-input" type="file" accept="image/jpeg,image/png,image/webp" class="hidden">
+          </div>
+          <div id="cover-file-name" class="muted mono" style="margin-top:8px"></div>
+        </div>
+      </div>
+      <div id="cover-msg" class="msg hidden"></div>
+      <div class="modal-foot">
+        <button id="btn-cover-reset" type="button" class="danger sm" data-i18n="cover.reset">Reset to Auto Cover</button>
+        <div class="row">
+          <button type="button" data-close="modal-cover" data-i18n="common.cancel">Cancel</button>
+          <button id="btn-cover-save" type="button" class="primary" data-i18n="cover.save">Save Cover</button>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -378,8 +425,8 @@
       <h2 id="preview-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n="reader.preview">Preview</h2>
       <div class="row" style="flex-shrink:0">
         <button id="btn-preview-fs" type="button" class="sm" data-i18n="common.fullscreen">Fullscreen</button>
-        <button id="btn-preview-dl" type="button" class="sm" data-i18n="common.download">Download</button>
-        <button type="button" class="sm" data-close="modal-preview" data-i18n="common.close">Close</button>
+        <button id="btn-preview-dl" type="button" class="sm"><span class="ico" data-icon="download"></span><span data-i18n="common.download">Download</span></button>
+        <button type="button" class="sm icon-btn" data-close="modal-preview" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
       </div>
     </div>
     <div class="modal-body" id="preview-body"></div>
@@ -390,12 +437,12 @@
 <div id="modal-quota" class="modal-backdrop hidden">
   <div class="modal" style="max-width:480px">
     <div class="modal-head">
-      <h2 data-i18n="quota.title">Capacity Reserve Exceeded</h2>
-      <button type="button" class="sm" data-close="modal-quota" data-i18n="common.cancel">Cancel</button>
+      <h2><span class="ico" data-icon="alert"></span><span data-i18n="quota.title">Capacity Reserve Exceeded</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-quota" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <p id="quota-modal-text"></p>
-      <div class="row" style="justify-content:flex-end;margin-top:16px">
+      <div class="modal-foot">
         <button type="button" data-close="modal-quota" data-i18n="common.cancel">Cancel</button>
         <button id="btn-force-select" type="button" class="primary" data-i18n="quota.force">Force Select Anyway</button>
       </div>

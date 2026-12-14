@@ -31,6 +31,8 @@ Browse your library from any browser, choose what each e-reader keeps via drag-a
 | Item dragged **below the Sync Line** | Kept safely on the server; removed from the e-reader (`.sdr` notes backed up first, empty managed folders pruned) |
 | Sent directly (**LocalSend**, USB, notebooks) | **Never touched or deleted** by sync — stays local-only on the e-reader |
 | Synced book deleted manually on e-reader | Re-downloaded on next sync unless moved below the Sync Line first |
+| Excluded via **`ignore_paths`** or `.librarysyncignore` | Hidden from Web UI browsing, covers, search, and sync manifests without moving files on disk |
+| Custom folder covers (`.cover.jpg\|png\|webp`) | Displayed in the Web UI (via the **Cover** button) without ever syncing to KOReader |
 
 ## Setup with an AI Agent
 

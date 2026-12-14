@@ -45,6 +45,26 @@ A single `librarysync-server` instance can serve multiple e-readers from one sha
 - **Per-device `.sdr` sidecar backups:** Reading-note archives for the default device are stored under `sidecars/`, while secondary devices are isolated in `sidecars/<device_id>/` (with path-traversal checks).
 - **Sync-only device tokens:** Each secondary device gets a dedicated sync bearer token (or scoped `/d/<device_id>/v1/*` endpoint). Sync-only tokens can access `/v1/*` and `/d/<id>/v1/*`, and are explicitly blocked with `403 Forbidden` on all `/api/ui/*` Web UI admin routes. Only the master `LIBRARYSYNC_TOKEN` can unlock the Web UI.
 
+## Ignoring Folders & Files (`ignore_paths` & `.librarysyncignore`)
+
+If you point `librarysync-server` directly at an existing `~/Books` directory, you can exclude specific folders, filenames, or glob patterns without reorganizing files on disk:
+
+- **Web UI / `server.json` (`ignore_paths`):** Configure patterns in **Settings → Ignored folders / paths (one per line)** (stored as a normalized top-level `"ignore_paths"` array in `server.json` and editable via `POST /api/ui/settings`).
+- **`.librarysyncignore` file:** Optionally place a `.librarysyncignore` file in the root of `library_dir` with one pattern per line (blank lines and `#` comments are ignored).
+- **Pattern matching:**
+  - Exact relative path (e.g., `Archive`, `Comics/Drafts`) excludes that entry and everything underneath it.
+  - Single-segment name without `/` (e.g., `private_notes`) matches any file or folder with that basename anywhere in the library.
+  - Glob patterns (e.g., `*.tmp`, `Drafts/*`) match via `fnmatch` rules.
+- Ignored entries are excluded from `/v1/manifest`, `hash` index builds, `/api/ui/browse` listings and subdirectory counts, `/api/ui/search`, `/api/ui/cover`, `/api/ui/file`, `/api/ui/preview`, and cannot be targeted by upload, mkdir, or move operations. Traversal (`..`), absolute paths (`/`), and backslashes (`\`) are rejected.
+
+## Custom Folder Covers & Recursive Search
+
+- **Custom Folder Covers (`.cover.jpg` / `.cover.jpeg` / `.cover.png` / `.cover.webp`):**
+  - Place a `.cover.*` image inside any folder or use the Web UI **Cover** button (`POST /api/ui/cover?path=<rel_dir>` with raw `image/jpeg|png|webp` or `multipart/form-data` `file` up to 10 MiB; `DELETE /api/ui/cover?path=<rel_dir>` resets to automatic inheritance).
+  - `.cover.*` takes highest priority over `cover.jpg` and child-book cover inheritance, immediately invalidates cached thumbnails/`ETag`, and is automatically excluded from `/v1/manifest` and `/api/ui/browse` because it starts with `.`.
+- **Recursive Library Search (`GET /api/ui/search?q=<query>&path=<scope>&device=<id>`):**
+  - Performs an in-memory multi-token search across folder and file relative paths under `scope` (or the entire library when omitted), strictly respecting `ignore_paths` / `.librarysyncignore` and capping results at 200 items (`truncated: true` if exceeded).
+
 ## HTTP/1.1 Sync Protocol
 
 The server speaks standard HTTP/1.1 (`Keep-Alive`) over LAN or Tailscale, compatible with `librarysync.koplugin`:
