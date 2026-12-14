@@ -5,6 +5,8 @@ import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import html
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 import io
@@ -12,15 +14,17 @@ import json
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import tarfile
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -41,6 +45,8 @@ GiB = 1024 ** 3
 FORMATS = BOOK_EXTS
 SIDECAR_LIMIT = 64 * 1024 * 1024
 MAX_JSON_BODY = 2 * 1024 * 1024
+MAX_UPLOAD_BYTES = 2 * GiB
+MAX_EPUB_CHAPTER_BYTES = 8 * 1024 * 1024
 DEFAULT_PORT = 8093
 
 DEVICE_PRESETS: dict[str, dict[str, object]] = {
@@ -283,7 +289,7 @@ def normalize_server_config(raw: dict, config_path: Path) -> dict:
     cfg["max_bytes"] = int(cfg.get("max_bytes") or (40 * GiB))
     cfg["reserve_bytes"] = int(cfg.get("reserve_bytes") if cfg.get("reserve_bytes") is not None else (4 * GiB))
     cfg["device_name"] = str(cfg.get("device_name") or "E-Reader")
-    cfg["library_name"] = str(cfg.get("library_name") or "My Library")
+    cfg["library_name"] = str(cfg.get("library_name") or "LibrarySync")
     cfg["parallel_downloads"] = max(1, min(8, int(cfg.get("parallel_downloads") or 4)))
     cfg["preset"] = str(cfg.get("preset") or "custom")
     if "selected_paths" not in cfg and not cfg.get("selection_dir"):
@@ -451,7 +457,7 @@ class Library:
                 "version": 1,
                 "library_id": self.config["library_id"],
                 "snapshot_id": snapshot_id,
-                "library_name": self.config.get("library_name", "My Library"),
+                "library_name": self.config.get("library_name", "LibrarySync"),
                 "device_name": self.config.get("device_name", "E-Reader"),
                 "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 "max_bytes": max_bytes,
@@ -695,7 +701,7 @@ class Library:
                         "previewable": ext in {".pdf", ".cbz", ".cbr", ".epub", ".txt", ".png", ".jpg", ".jpeg", ".webp"},
                     })
 
-            breadcrumbs: list[dict[str, str]] = [{"name": self.config.get("library_name", "Library"), "path": ""}]
+            breadcrumbs: list[dict[str, str]] = [{"name": self.config.get("library_name", "LibrarySync"), "path": ""}]
             if norm_path:
                 acc: list[str] = []
                 for part in norm_path.split("/"):
@@ -1142,7 +1148,7 @@ class Library:
             return {
                 "ok": True,
                 "version": __version__,
-                "library_name": self.config.get("library_name", "My Library"),
+                "library_name": self.config.get("library_name", "LibrarySync"),
                 "device_name": self.config.get("device_name", "E-Reader"),
                 "preset": self.config.get("preset", "custom"),
                 "presets": DEVICE_PRESETS,
@@ -1176,7 +1182,7 @@ class Library:
             return {
                 "ok": True,
                 "status": "ok",
-                "library_name": self.config.get("library_name", "My Library"),
+                "library_name": self.config.get("library_name", "LibrarySync"),
                 "version": __version__,
                 "selected_files": selected_files,
                 "selected_bytes": selected_bytes,
@@ -1291,6 +1297,190 @@ class Library:
             raise ValueError("Sidecar archive not found")
         return target
 
+    def _resolve_dir(self, rel_dir: str) -> tuple[str, Path]:
+        if not self.canonical.is_dir():
+            raise ValueError("Library directory is unavailable")
+        cleaned = (rel_dir or "").strip().strip("/")
+        if not cleaned:
+            return "", self.canonical.resolve(strict=True)
+        norm = normalize_rel_path(cleaned)
+        target = resolve_under_root(self.canonical, norm)
+        phys = target.resolve(strict=True)
+        if not phys.is_dir():
+            raise ValueError(f"Not a directory: {norm}")
+        return norm, phys
+
+    def create_folder(self, rel_dir: str, name: str) -> dict:
+        with self.lock:
+            norm_parent, parent_phys = self._resolve_dir(rel_dir)
+            clean_name = _validate_single_name(name)
+            dest = parent_phys / clean_name
+            if dest.exists() or dest.is_symlink():
+                raise ValueError(f"Already exists: {clean_name}")
+            dest.mkdir(parents=False, exist_ok=False)
+            rel_new = f"{norm_parent}/{clean_name}" if norm_parent else clean_name
+            self.snapshot = None
+            self.last_scan = 0.0
+            return {"ok": True, "path": rel_new, "overview": self.overview()}
+
+    def move_item(self, src_rel: str, dst_dir_rel: str) -> dict:
+        with self.lock:
+            if not self.canonical.is_dir():
+                raise ValueError("Library directory is unavailable")
+            norm_src = normalize_rel_path(src_rel)
+            src_path = resolve_under_root(self.canonical, norm_src)
+            src_phys = src_path.resolve(strict=True)
+            norm_dst_dir, dst_dir_phys = self._resolve_dir(dst_dir_rel)
+
+            if src_phys.is_dir() and (norm_dst_dir == norm_src or norm_dst_dir.startswith(norm_src + "/")):
+                raise ValueError("Cannot move a folder into itself")
+
+            dst_path = dst_dir_phys / src_path.name
+            dst_rel = f"{norm_dst_dir}/{src_path.name}" if norm_dst_dir else src_path.name
+            if dst_rel == norm_src:
+                raise ValueError("Source and destination are the same")
+            if dst_path.exists() or dst_path.is_symlink():
+                raise ValueError(f"Target already exists: {dst_rel}")
+
+            json_mode, select_all, current_list = self._parse_selection()
+            covered_by_ancestor = (
+                json_mode
+                and not select_all
+                and any(norm_src.startswith(sel + "/") for sel in current_list)
+            )
+
+            try:
+                src_path.rename(dst_path)
+            except OSError:
+                shutil.move(str(src_path), str(dst_path))
+
+            dst_phys = dst_path.resolve(strict=True)
+            old_prefix = str(src_phys) + "/"
+            new_prefix = str(dst_phys) + "/"
+            new_hashes: dict[str, dict] = {}
+            for k, v in self.hashes.items():
+                if k == str(src_phys):
+                    new_hashes[str(dst_phys)] = v
+                elif k.startswith(old_prefix):
+                    new_hashes[new_prefix + k[len(old_prefix):]] = v
+                else:
+                    new_hashes[k] = v
+            self.hashes = new_hashes
+            atomic_json(self.index_path, self.hashes)
+
+            if json_mode and not select_all:
+                rewritten: list[str] = []
+                for entry in current_list:
+                    if entry == norm_src:
+                        rewritten.append(dst_rel)
+                    elif entry.startswith(norm_src + "/"):
+                        rewritten.append(dst_rel + entry[len(norm_src):])
+                    else:
+                        rewritten.append(entry)
+                updated: list[str] = []
+                for entry in rewritten:
+                    updated = self._add_with_collapse(updated, entry)
+                if covered_by_ancestor:
+                    updated = self._add_with_collapse(updated, dst_rel)
+                self.config["selected_paths"] = updated
+                self._save_config()
+
+            self.snapshot = None
+            self.last_scan = 0.0
+            return {"ok": True, "src": norm_src, "dst": dst_rel, "overview": self.overview()}
+
+    def finalize_uploaded_temp(
+        self,
+        rel_dir: str,
+        filename: str,
+        temp_path: Path,
+        written: int,
+        digest: str,
+        *,
+        auto_sync: bool = False,
+    ) -> dict:
+        with self.lock:
+            norm_dir, target_dir = self._resolve_dir(rel_dir)
+            clean_name = _validate_single_name(filename)
+            dest = target_dir / clean_name
+            if dest.is_symlink() or dest.is_dir():
+                raise ValueError("Invalid upload target")
+            os.chmod(temp_path, 0o644)
+            try:
+                os.replace(temp_path, dest)
+            except OSError:
+                shutil.move(str(temp_path), str(dest))
+
+            phys = dest.resolve(strict=True)
+            rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
+            self.hashes[str(phys)] = {"fingerprint": fingerprint(phys), "sha256": digest}
+            atomic_json(self.index_path, self.hashes)
+            self.snapshot = None
+            self.last_scan = 0.0
+
+            auto_synced = False
+            warning = None
+            if auto_sync:
+                json_mode, select_all, _ = self._parse_selection()
+                if json_mode and select_all:
+                    auto_synced = True
+                elif json_mode:
+                    try:
+                        sel_res = self.update_selection(action="add", path=rel_dest)
+                        auto_synced = True
+                        warning = sel_res.get("warning")
+                    except QuotaExceededError as exc:
+                        warning = str(exc)
+
+            return {
+                "ok": True,
+                "path": rel_dest,
+                "bytes": written,
+                "sha256": digest,
+                "auto_synced": auto_synced,
+                "warning": warning,
+                "overview": self.overview(),
+            }
+
+    def save_upload_stream(
+        self,
+        rel_dir: str,
+        filename: str,
+        body,
+        length: int,
+        *,
+        auto_sync: bool = False,
+    ) -> dict:
+        with self.lock:
+            _, target_dir = self._resolve_dir(rel_dir)
+            _validate_single_name(filename)
+            dest_check = target_dir / _validate_single_name(filename)
+            if dest_check.is_symlink() or dest_check.is_dir():
+                raise ValueError("Invalid upload target")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=target_dir)
+        temp = Path(tmp_name)
+        try:
+            written = 0
+            digest = hashlib.sha256()
+            with os.fdopen(fd, "wb") as out:
+                remaining = length
+                while remaining > 0:
+                    block = body.read(min(1024 * 1024, remaining))
+                    if not block:
+                        raise ValueError("Incomplete upload payload")
+                    out.write(block)
+                    digest.update(block)
+                    written += len(block)
+                    remaining -= len(block)
+                out.flush()
+                os.fsync(out.fileno())
+            return self.finalize_uploaded_temp(
+                rel_dir, filename, temp, written, digest.hexdigest(), auto_sync=auto_sync,
+            )
+        finally:
+            temp.unlink(missing_ok=True)
+
     def preview_info(self, rel_path: str) -> dict:
         target = resolve_under_root(self.canonical, rel_path)
         phys = target.resolve(strict=True)
@@ -1322,42 +1512,489 @@ class Library:
             return {"ok": True, "kind": "epub", "name": name, "path": rel_path, **meta}
         return {"ok": True, "kind": "download", "name": name, "path": rel_path}
 
+    def preview_epub_chapter(self, rel_path: str, chapter_idx: int) -> dict:
+        target = resolve_under_root(self.canonical, rel_path)
+        phys = target.resolve(strict=True)
+        if not phys.is_file() or phys.suffix.lower() != ".epub":
+            raise ValueError("Not an EPUB file")
+        parsed = _parse_epub_book(phys)
+        spine: list[dict[str, str]] = parsed["spine"]
+        if chapter_idx < 0 or chapter_idx >= len(spine):
+            raise FileNotFoundError("Chapter not found")
+        entry = spine[chapter_idx]
+        with zipfile.ZipFile(phys, "r") as zf:
+            info = zf.getinfo(entry["href"])
+            if info.file_size > MAX_EPUB_CHAPTER_BYTES:
+                raise ValueError("Chapter exceeds maximum readable size")
+            with zf.open(info, "r") as fp:
+                raw = fp.read(MAX_EPUB_CHAPTER_BYTES + 1)
+            if len(raw) > MAX_EPUB_CHAPTER_BYTES:
+                raise ValueError("Chapter exceeds maximum readable size")
+        sanitized = _sanitize_epub_html(raw.decode("utf-8", errors="replace"))
+        return {
+            "ok": True,
+            "kind": "epub",
+            "chapter": chapter_idx,
+            "chapter_count": len(spine),
+            "title": entry["title"],
+            "html": sanitized,
+        }
 
-def _extract_epub_preview(path: Path) -> dict:
+
+def _validate_single_name(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("Name must be a string")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or any(ord(c) < 32 for c in cleaned)
+        or cleaned.startswith(".")
+        or cleaned.endswith(".sdr")
+    ):
+        raise ValueError(f"Invalid name: {raw!r}")
+    return cleaned
+
+
+def _resolve_zip_href(base_file: str, href: str) -> str:
+    clean = unquote(href.split("#", 1)[0]).strip()
+    if not clean:
+        return ""
+    base_dir = posixpath.dirname(base_file)
+    joined = posixpath.join(base_dir, clean) if base_dir else clean
+    return posixpath.normpath(joined).lstrip("/")
+
+
+def _extract_html_heading(raw_html: str) -> str:
+    for pattern in (r"<h[1-3][^>]*>(.*?)</h[1-3]>", r"<title[^>]*>(.*?)</title>"):
+        match = re.search(pattern, raw_html, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            text = re.sub(r"<[^>]+>", " ", match.group(1))
+            text = html.unescape(re.sub(r"\s+", " ", text)).strip()
+            if text:
+                return text[:120]
+    return ""
+
+
+def _parse_epub_book(path: Path) -> dict:
     title = path.stem
     author = ""
     description = ""
-    chapters: list[str] = []
+    spine_entries: list[dict[str, str]] = []
     if not zipfile.is_zipfile(path):
-        return {"title": title, "author": author, "description": description, "chapters": chapters}
+        return {"title": title, "author": author, "description": description, "spine": spine_entries}
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names = {info.filename: info for info in zf.infolist() if not info.is_dir()}
-            opf_name = next((n for n in sorted(names) if n.lower().endswith(".opf")), None)
+            lower_map = {k.lower(): k for k in names}
+
+            def resolve_member(candidate: str) -> str | None:
+                if candidate in names:
+                    return candidate
+                return lower_map.get(candidate.lower())
+
+            opf_name = None
+            container_key = resolve_member("META-INF/container.xml")
+            if container_key and names[container_key].file_size <= 512 * 1024:
+                try:
+                    croot = ET.fromstring(zf.read(container_key))
+                    for elem in croot.iter():
+                        if elem.tag.rsplit("}", 1)[-1].lower() == "rootfile":
+                            fp = elem.attrib.get("full-path", "").strip()
+                            if fp:
+                                opf_name = resolve_member(posixpath.normpath(unquote(fp)).lstrip("/"))
+                                if opf_name:
+                                    break
+                except ET.ParseError:
+                    opf_name = None
+            if not opf_name:
+                opf_name = next((n for n in sorted(names) if n.lower().endswith(".opf")), None)
+
+            manifest: dict[str, tuple[str, str, str]] = {}
+            spine_idrefs: list[str] = []
+            spine_toc_id = ""
+            nav_path: str | None = None
+            ncx_path: str | None = None
+
             if opf_name and names[opf_name].file_size <= 2 * 1024 * 1024:
-                raw = zf.read(opf_name)
-                root = ET.fromstring(raw)
+                root = ET.fromstring(zf.read(opf_name))
                 for elem in root.iter():
                     tag = elem.tag.rsplit("}", 1)[-1].lower()
-                    val = (elem.text or "").strip()
-                    if not val:
-                        continue
                     if tag == "title" and title == path.stem:
-                        title = val
+                        val = (elem.text or "").strip()
+                        if val:
+                            title = val
                     elif tag == "creator" and not author:
-                        author = val
+                        val = (elem.text or "").strip()
+                        if val:
+                            author = val
                     elif tag == "description" and not description:
-                        description = re.sub(r"<[^>]+>", " ", val)
-                        description = re.sub(r"\s+", " ", description).strip()[:600]
-            htmls = [
-                n for n in sorted(names, key=natural_sort_key)
-                if PurePosixPath(n).suffix.lower() in (".xhtml", ".html", ".htm")
-            ]
-            for h in htmls[:12]:
-                chapters.append(PurePosixPath(h).name)
+                        val = (elem.text or "").strip()
+                        if val:
+                            description = re.sub(r"<[^>]+>", " ", val)
+                            description = re.sub(r"\s+", " ", description).strip()[:600]
+                    elif tag == "item":
+                        item_id = elem.attrib.get("id", "").strip()
+                        href = elem.attrib.get("href", "").strip()
+                        mtype = elem.attrib.get("media-type", "").strip().lower()
+                        props = elem.attrib.get("properties", "").strip().lower()
+                        if item_id and href:
+                            resolved = resolve_member(_resolve_zip_href(opf_name, href))
+                            if resolved:
+                                manifest[item_id] = (resolved, mtype, props)
+                                if "nav" in props.split() and not nav_path:
+                                    nav_path = resolved
+                                if mtype == "application/x-dtbncx+xml" and not ncx_path:
+                                    ncx_path = resolved
+                    elif tag == "spine":
+                        spine_toc_id = elem.attrib.get("toc", "").strip()
+                    elif tag == "itemref":
+                        idref = elem.attrib.get("idref", "").strip()
+                        if idref:
+                            spine_idrefs.append(idref)
+
+            if spine_toc_id and spine_toc_id in manifest:
+                ncx_path = manifest[spine_toc_id][0]
+            if not ncx_path:
+                ncx_path = next((n for n in sorted(names) if n.lower().endswith(".ncx")), None)
+
+            toc_titles: dict[str, str] = {}
+            if nav_path and names[nav_path].file_size <= 1024 * 1024:
+                try:
+                    nav_root = ET.fromstring(zf.read(nav_path))
+                    for nav in nav_root.iter():
+                        if nav.tag.rsplit("}", 1)[-1].lower() == "nav":
+                            for a in nav.iter():
+                                if a.tag.rsplit("}", 1)[-1].lower() == "a":
+                                    href = a.attrib.get("href", "")
+                                    label = re.sub(r"\s+", " ", "".join(a.itertext())).strip()
+                                    if href and label:
+                                        target_href = resolve_member(_resolve_zip_href(nav_path, href))
+                                        if target_href and target_href not in toc_titles:
+                                            toc_titles[target_href] = label
+                            if toc_titles:
+                                break
+                except ET.ParseError:
+                    pass
+
+            if not toc_titles and ncx_path and names[ncx_path].file_size <= 1024 * 1024:
+                try:
+                    ncx_root = ET.fromstring(zf.read(ncx_path))
+                    for np_el in ncx_root.iter():
+                        if np_el.tag.rsplit("}", 1)[-1].lower() == "navpoint":
+                            label = ""
+                            src = ""
+                            for child in np_el:
+                                ctag = child.tag.rsplit("}", 1)[-1].lower()
+                                if ctag == "navlabel":
+                                    label = re.sub(r"\s+", " ", "".join(child.itertext())).strip()
+                                elif ctag == "content":
+                                    src = child.attrib.get("src", "").strip()
+                            if label and src:
+                                target_src = resolve_member(_resolve_zip_href(ncx_path, src))
+                                if target_src and target_src not in toc_titles:
+                                    toc_titles[target_src] = label
+                except ET.ParseError:
+                    pass
+
+            ordered_files: list[str] = []
+            seen_files: set[str] = set()
+            for idref in spine_idrefs:
+                entry = manifest.get(idref)
+                if not entry:
+                    continue
+                fpath, mtype, _ = entry
+                suf = PurePosixPath(fpath).suffix.lower()
+                if mtype in ("application/xhtml+xml", "text/html") or suf in (".xhtml", ".html", ".htm"):
+                    if fpath not in seen_files:
+                        seen_files.add(fpath)
+                        ordered_files.append(fpath)
+
+            if not ordered_files:
+                ordered_files = [
+                    n for n in sorted(names, key=natural_sort_key)
+                    if PurePosixPath(n).suffix.lower() in (".xhtml", ".html", ".htm")
+                ]
+
+            for idx, fpath in enumerate(ordered_files):
+                ch_title = toc_titles.get(fpath, "")
+                if not ch_title and names[fpath].file_size <= 512 * 1024:
+                    snippet = zf.read(fpath)[:16384].decode("utf-8", errors="replace")
+                    ch_title = _extract_html_heading(snippet)
+                if not ch_title:
+                    ch_title = PurePosixPath(fpath).stem or f"Chapter {idx + 1}"
+                spine_entries.append({"href": fpath, "title": ch_title})
     except Exception:
         pass
-    return {"title": title, "author": author, "description": description, "chapters": chapters}
+    return {"title": title, "author": author, "description": description, "spine": spine_entries}
+
+
+def _extract_epub_preview(path: Path) -> dict:
+    parsed = _parse_epub_book(path)
+    chapters = [c["title"] for c in parsed["spine"]]
+    return {
+        "title": parsed["title"],
+        "author": parsed["author"],
+        "description": parsed["description"],
+        "chapter_count": len(chapters),
+        "chapters": chapters,
+    }
+
+
+_ALLOWED_EPUB_TAGS = frozenset({
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "span", "br", "hr",
+    "em", "i", "strong", "b", "u", "s", "blockquote", "pre", "code",
+    "ul", "ol", "li", "dl", "dt", "dd", "a", "figure", "figcaption", "sup", "sub",
+})
+_VOID_EPUB_TAGS = frozenset({"br", "hr"})
+_DROP_SUBTREE_TAGS = frozenset({
+    "script", "style", "head", "title", "iframe", "object", "embed", "link",
+    "svg", "math", "noscript", "template", "form", "textarea", "select", "button",
+})
+_HTML_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "param", "source", "track", "wbr",
+})
+
+
+class _EpubHtmlSanitizer(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out: list[str] = []
+        self.drop_stack: list[str] = []
+        self.open_tags: list[str] = []
+
+    @staticmethod
+    def _sanitize_href(raw_href: str) -> str | None:
+        href = raw_href.strip()
+        if not href:
+            return None
+        compact = re.sub(r"[\x00-\x20]+", "", href).lower()
+        if compact.startswith(("javascript:", "vbscript:", "data:", "file:")):
+            return None
+        if compact.startswith(("http://", "https://")):
+            return href
+        if "#" in href:
+            frag = re.sub(r"[^A-Za-z0-9_.:-]", "", href.split("#", 1)[1])
+            return f"#{frag}" if frag else "#"
+        return "#"
+
+    def _emit_start(self, tag: str, attrs: list[tuple[str, str | None]], self_closing: bool) -> None:
+        t = tag.lower()
+        if t in _DROP_SUBTREE_TAGS:
+            if not self_closing and t not in _HTML_VOID_TAGS:
+                self.drop_stack.append(t)
+            return
+        if self.drop_stack or t not in _ALLOWED_EPUB_TAGS:
+            return
+
+        safe_attrs: list[str] = []
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if "id" in attr_map:
+            cid = attr_map["id"].strip()
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}", cid):
+                safe_attrs.append(f'id="{html.escape(cid, quote=True)}"')
+
+        if t == "a" and "href" in attr_map:
+            clean_href = self._sanitize_href(attr_map["href"])
+            if clean_href is not None:
+                safe_attrs.append(f'href="{html.escape(clean_href, quote=True)}"')
+                if clean_href.startswith(("http://", "https://")):
+                    safe_attrs.append('target="_blank"')
+                    safe_attrs.append('rel="noopener noreferrer"')
+
+        attr_str = (" " + " ".join(safe_attrs)) if safe_attrs else ""
+        self.out.append(f"<{t}{attr_str}>")
+        if t not in _VOID_EPUB_TAGS and not self_closing:
+            self.open_tags.append(t)
+        elif t not in _VOID_EPUB_TAGS and self_closing:
+            self.out.append(f"</{t}>")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._emit_start(tag, attrs, self_closing=False)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._emit_start(tag, attrs, self_closing=True)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self.drop_stack:
+            if t in self.drop_stack:
+                while self.drop_stack:
+                    popped = self.drop_stack.pop()
+                    if popped == t:
+                        break
+            return
+        if t in _ALLOWED_EPUB_TAGS and t not in _VOID_EPUB_TAGS and t in self.open_tags:
+            while self.open_tags:
+                popped = self.open_tags.pop()
+                self.out.append(f"</{popped}>")
+                if popped == t:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if not self.drop_stack and data:
+            self.out.append(html.escape(data, quote=False))
+
+    def finish(self) -> str:
+        while self.open_tags:
+            self.out.append(f"</{self.open_tags.pop()}>")
+        return "".join(self.out).strip()
+
+
+def _sanitize_epub_html(raw_html: str) -> str:
+    parser = _EpubHtmlSanitizer()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.finish()
+
+
+def _parse_multipart_boundary(content_type: str) -> bytes:
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', content_type, flags=re.IGNORECASE)
+    if not match:
+        raise ValueError("Missing multipart boundary")
+    raw = (match.group(1) or match.group(2)).strip()
+    if not raw:
+        raise ValueError("Empty multipart boundary")
+    return raw.encode("latin-1")
+
+
+def _extract_multipart_upload(rfile, total_length: int, boundary: bytes, scratch_dir: Path) -> tuple[dict[str, str], str, Path, int, str]:
+    """Stream multipart/form-data upload into a temp file in scratch_dir."""
+    first_marker = b"--" + boundary
+    delim = b"\r\n--" + boundary
+    remaining = total_length
+    buf = bytearray()
+
+    def fill_buf(min_bytes: int) -> None:
+        nonlocal remaining
+        while len(buf) < min_bytes and remaining > 0:
+            chunk = rfile.read(min(65536, remaining))
+            if not chunk:
+                raise ValueError("Incomplete multipart upload")
+            remaining -= len(chunk)
+            buf.extend(chunk)
+
+    fill_buf(len(first_marker) + 2)
+    start_idx = buf.find(first_marker)
+    while start_idx == -1:
+        if len(buf) > 65536 or remaining == 0:
+            raise ValueError("Malformed multipart upload")
+        fill_buf(len(buf) + 4096)
+        start_idx = buf.find(first_marker)
+    del buf[:start_idx]
+
+    fields: dict[str, str] = {}
+    upload_filename: str | None = None
+    written = 0
+    digest = hashlib.sha256()
+    fd, tmp_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=scratch_dir)
+    temp_path = Path(tmp_name)
+    file_written = False
+
+    try:
+        os.close(fd)
+        while True:
+            fill_buf(len(first_marker) + 2)
+            if not buf.startswith(first_marker):
+                raise ValueError("Malformed multipart boundary")
+            del buf[:len(first_marker)]
+            fill_buf(2)
+            if buf[:2] == b"--":
+                break
+            if buf[:2] == b"\r\n":
+                del buf[:2]
+            elif buf[:1] == b"\n":
+                del buf[:1]
+            else:
+                raise ValueError("Malformed multipart part delimiter")
+
+            while True:
+                hdr_end = buf.find(b"\r\n\r\n")
+                if hdr_end != -1:
+                    break
+                if len(buf) > 65536 or remaining == 0:
+                    raise ValueError("Malformed multipart part headers")
+                fill_buf(len(buf) + 4096)
+
+            raw_headers = bytes(buf[:hdr_end]).decode("utf-8", errors="replace")
+            del buf[:hdr_end + 4]
+
+            part_name = ""
+            part_filename: str | None = None
+            for line in raw_headers.split("\r\n"):
+                if line.lower().startswith("content-disposition:"):
+                    nm = re.search(r'name="([^"]*)"', line)
+                    if nm:
+                        part_name = nm.group(1)
+                    fn = re.search(r'filename="([^"]*)"', line)
+                    if fn:
+                        part_filename = fn.group(1)
+
+            if part_filename is not None:
+                if file_written:
+                    raise ValueError("Multiple file parts are not supported in a single upload")
+                upload_filename = _validate_single_name(part_filename)
+                file_written = True
+                with temp_path.open("wb") as out:
+                    while True:
+                        fill_buf(len(delim) + 1)
+                        idx = buf.find(delim)
+                        if idx != -1:
+                            if idx > 0:
+                                chunk = bytes(buf[:idx])
+                                out.write(chunk)
+                                digest.update(chunk)
+                                written += len(chunk)
+                            del buf[:idx + 2]
+                            break
+                        safe = len(buf) - len(delim)
+                        if safe > 0:
+                            chunk = bytes(buf[:safe])
+                            out.write(chunk)
+                            digest.update(chunk)
+                            written += len(chunk)
+                            del buf[:safe]
+                        elif remaining == 0:
+                            raise ValueError("Unterminated multipart file part")
+                    out.flush()
+                    os.fsync(out.fileno())
+            else:
+                field_buf = bytearray()
+                while True:
+                    fill_buf(len(delim) + 1)
+                    idx = buf.find(delim)
+                    if idx != -1:
+                        if len(field_buf) + idx > 65536:
+                            raise ValueError("Multipart form field too large")
+                        field_buf.extend(buf[:idx])
+                        del buf[:idx + 2]
+                        break
+                    safe = len(buf) - len(delim)
+                    if safe > 0:
+                        if len(field_buf) + safe > 65536:
+                            raise ValueError("Multipart form field too large")
+                        field_buf.extend(buf[:safe])
+                        del buf[:safe]
+                    elif remaining == 0:
+                        raise ValueError("Unterminated multipart form field")
+                if part_name:
+                    fields[part_name] = bytes(field_buf).decode("utf-8", errors="replace")
+
+        while remaining > 0:
+            drain = rfile.read(min(65536, remaining))
+            if not drain:
+                break
+            remaining -= len(drain)
+
+        if not file_written or upload_filename is None:
+            raise ValueError("Missing file part in multipart upload")
+        return fields, upload_filename, temp_path, written, digest.hexdigest()
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 class FastHTTPServer(ThreadingHTTPServer):
@@ -1602,6 +2239,10 @@ def make_handler(library: Library):
                     if (qs.get("info") or ["0"])[0] == "1":
                         self.json_response(200, library.preview_info(rel))
                         return
+                    if "chapter" in qs:
+                        chapter_idx = int((qs.get("chapter") or ["0"])[0])
+                        self.json_response(200, library.preview_epub_chapter(rel, chapter_idx))
+                        return
                     page_raw = (qs.get("page") or ["0"])[0]
                     page_idx = int(page_raw)
                     target = resolve_under_root(library.canonical, rel)
@@ -1662,6 +2303,64 @@ def make_handler(library: Library):
                     payload = self.read_json_body()
                     self.json_response(200, library.update_settings(payload))
 
+                elif path == "/api/ui/mkdir":
+                    payload = self.read_json_body()
+                    res = library.create_folder(
+                        str(payload.get("path") or ""),
+                        str(payload.get("name") or ""),
+                    )
+                    self.json_response(200, res)
+
+                elif path == "/api/ui/move":
+                    payload = self.read_json_body()
+                    res = library.move_item(
+                        str(payload.get("src") or ""),
+                        str(payload.get("dst_dir") or ""),
+                    )
+                    self.json_response(200, res)
+
+                elif path == "/api/ui/upload":
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                    except ValueError:
+                        self.json_response(400, {"error": "Invalid Content-Length"})
+                        return
+                    if length <= 0:
+                        self.close_connection = True
+                        self.json_response(400, {"error": "Empty or invalid upload body"})
+                        return
+                    if length > MAX_UPLOAD_BYTES:
+                        self.close_connection = True
+                        self.json_response(413, {"error": "Upload exceeds 2 GiB maximum size"})
+                        return
+                    ctype = self.headers.get("Content-Type", "")
+                    if ctype.lower().startswith("multipart/form-data"):
+                        boundary = _parse_multipart_boundary(ctype)
+                        fields, filename, temp_path, written, digest = _extract_multipart_upload(
+                            self.rfile, length, boundary, library.canonical,
+                        )
+                        try:
+                            rel_dir = fields.get("path", "")
+                            auto_sync = fields.get("auto_sync", "").strip().lower() in ("1", "true", "yes")
+                            res = library.finalize_uploaded_temp(
+                                rel_dir, filename, temp_path, written, digest, auto_sync=auto_sync,
+                            )
+                        finally:
+                            temp_path.unlink(missing_ok=True)
+                        self.json_response(200, res)
+                    else:
+                        raw_dir = unquote(self.headers.get("X-Upload-Path", ""))
+                        raw_filename = unquote(self.headers.get("X-Upload-Filename", ""))
+                        auto_sync = self.headers.get("X-Auto-Sync", "").strip().lower() in ("1", "true", "yes")
+                        if not raw_filename:
+                            self.close_connection = True
+                            self.json_response(400, {"error": "Missing X-Upload-Filename header"})
+                            return
+                        res = library.save_upload_stream(
+                            raw_dir, raw_filename, self.rfile, length, auto_sync=auto_sync,
+                        )
+                        self.json_response(200, res)
+
                 elif path == "/v1/transfer/status":
                     payload = self.read_json_body()
                     library.record_client_status(self.client_address[0], payload)
@@ -1692,8 +2391,14 @@ def make_handler(library: Library):
                     "reserve_bytes": exc.reserve_bytes,
                     "exceeds_max": exc.total_bytes > exc.max_bytes,
                 })
+            except PermissionError as exc:
+                self.close_connection = True
+                self.json_response(403, {"error": f"Permission denied: {exc}"})
             except (ValueError, FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError, tarfile.TarError) as exc:
+                self.close_connection = True
                 self.json_response(400, {"error": str(exc)})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     return Handler
 

@@ -46,13 +46,13 @@ python3 -m librarysync_server serve --library-dir /path/to/books --config ./serv
 
 ### Option C: Pair KOReader (`librarysync.koplugin`)
 
-1. Open the **Web UI** (`http://<server-ip>:8093/`) and unlock with your Access Token.
+1. Open the **Web UI** (`http://<server-ip>:8093/`) and unlock with your Access Token (click **"Where do I find my token?"** on the login screen if needed, or run `librarysync-server token [--uri|--json]` on the host).
 2. Click **KOReader Pairing** and copy the `lsync://...` code (or download `client.json`).
 3. In KOReader, open **Tools → Library Sync → Quick setup** and paste the `lsync://` code (or copy `client.json` to `koreader/settings/librarysync/client.json`), then tap **Sync library now**.
 
 ## CLI & Environment Variables
 
-Commands: `serve`, `init`, `status`, `list`, `select`, `manifest`, `hash`.
+Commands: `serve`, `init`, `token`, `status`, `list`, `select`, `manifest`, `hash`.
 
 | Flag | Environment Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -66,7 +66,7 @@ Commands: `serve`, `init`, `status`, `list`, `select`, `manifest`, `hash`.
 | `--max-gb` | `LIBRARYSYNC_MAX_GB` | `40` | E-reader total capacity (GiB) |
 | `--reserve-gb` | `LIBRARYSYNC_RESERVE_GB` | `4` | Safety reserve (GiB) |
 | `--device-name` | `LIBRARYSYNC_DEVICE_NAME` | `E-Reader` | Device label shown in UI |
-| `--library-name` | `LIBRARYSYNC_LIBRARY_NAME` | `My Library` | Library title shown in UI |
+| `--library-name` | `LIBRARYSYNC_LIBRARY_NAME` | `LibrarySync` | Library title shown in UI |
 
 See [`systemd/librarysync-server.service.example`](systemd/librarysync-server.service.example) for running as a systemd service.
 

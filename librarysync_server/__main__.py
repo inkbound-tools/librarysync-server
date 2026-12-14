@@ -274,6 +274,28 @@ def _cmd_hash(args: argparse.Namespace, config_path: Path) -> int:
     return 0
 
 
+def _cmd_token(args: argparse.Namespace, config_path: Path) -> int:
+    cfg = _load_or_require_config(config_path, args)
+    urls = resolve_urls(cfg)
+    pairing = build_pairing_code(urls, cfg["token"], parallel=cfg["parallel_downloads"])
+    web_ui = f"{urls[0]}/"
+    if args.uri:
+        print(pairing)
+        return 0
+    if args.json:
+        print(json.dumps({
+            "web_ui": web_ui,
+            "urls": urls,
+            "token": cfg["token"],
+            "pairing_code": pairing,
+        }, ensure_ascii=False, indent=2))
+        return 0
+    print(f"Web UI            : {web_ui}")
+    print(f"Access token      : {cfg['token']}")
+    print(f"Quick setup code  : {pairing}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", help="Path to server.json (env: LIBRARYSYNC_CONFIG)")
@@ -327,6 +349,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hash = sub.add_parser("hash", parents=[common], help="Scan library and rebuild SHA-256 index")
     p_hash.add_argument("--force", action="store_true", help="Recompute hashes even if file stat is unchanged")
 
+    p_token = sub.add_parser("token", parents=[common], help="Print Web UI URL, access token, and pairing URI")
+    token_fmt = p_token.add_mutually_exclusive_group()
+    token_fmt.add_argument("--uri", action="store_true", help="Print only the lsync:// pairing URI")
+    token_fmt.add_argument("--json", action="store_true", help="Output JSON")
+
     return parser
 
 
@@ -349,6 +376,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_manifest(args, config_path)
     if args.command == "hash":
         return _cmd_hash(args, config_path)
+    if args.command == "token":
+        return _cmd_token(args, config_path)
     return 1
 
 

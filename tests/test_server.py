@@ -1,6 +1,7 @@
 """Comprehensive unit and integration tests for librarysync_server."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import hashlib
 import http.client
 import io
@@ -188,6 +189,9 @@ class LibrarySyncServerTest(unittest.TestCase):
             ("GET", "/api/ui/sidecars"),
             ("POST", "/api/ui/select"),
             ("POST", "/api/ui/settings"),
+            ("POST", "/api/ui/upload"),
+            ("POST", "/api/ui/mkdir"),
+            ("POST", "/api/ui/move"),
             ("POST", "/v1/sidecars"),
             ("POST", "/v1/sidecars/upload"),
             ("POST", "/v1/transfer/status"),
@@ -478,6 +482,243 @@ class LibrarySyncServerTest(unittest.TestCase):
         self.assertEqual(cli_main(["select", "--config", str(cli_cfg), "--path", "Dune.epub"]), 0)
         self.assertEqual(cli_main(["manifest", "--config", str(cli_cfg)]), 0)
         self.assertEqual(cli_main(["status", "--config", str(cli_cfg), "--json"]), 0)
+
+        # Default branding is LibrarySync
+        cfg_obj = json.loads(cli_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(cfg_obj["library_name"], "LibrarySync")
+
+        # token subcommand (default, --uri, --json, missing config)
+        buf_def = io.StringIO()
+        with redirect_stdout(buf_def):
+            self.assertEqual(cli_main(["token", "--config", str(cli_cfg)]), 0)
+        out_def = buf_def.getvalue()
+        self.assertIn(cfg_obj["token"], out_def)
+        self.assertIn("lsync://", out_def)
+        self.assertIn("http://127.0.0.1:8094/", out_def)
+
+        buf_uri = io.StringIO()
+        with redirect_stdout(buf_uri):
+            self.assertEqual(cli_main(["token", "--config", str(cli_cfg), "--uri"]), 0)
+        self.assertTrue(buf_uri.getvalue().strip().startswith("lsync://"))
+
+        buf_json = io.StringIO()
+        with redirect_stdout(buf_json):
+            self.assertEqual(cli_main(["token", "--config", str(cli_cfg), "--json"]), 0)
+        tok_json = json.loads(buf_json.getvalue())
+        self.assertEqual(tok_json["token"], cfg_obj["token"])
+        self.assertTrue(tok_json["pairing_code"].startswith("lsync://"))
+        self.assertEqual(tok_json["web_ui"], "http://127.0.0.1:8094/")
+
+        with self.assertRaises(SystemExit):
+            cli_main(["token", "--config", str(self.root / "missing_server.json")])
+
+    def test_epub_spine_chapter_extraction_and_xss_sanitization(self) -> None:
+        epub_path = self.lib_dir / "ReaderTest.epub"
+        container_xml = (
+            '<?xml version="1.0"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            "</container>"
+        )
+        package_opf = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            "<dc:title>Sanitizer Book</dc:title><dc:creator>Author</dc:creator>"
+            "</metadata>"
+            "<manifest>"
+            '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>'
+            "</manifest>"
+            "<spine>"
+            '<itemref idref="c2"/>'
+            '<itemref idref="c1"/>'
+            "</spine>"
+            "</package>"
+        )
+        nav_xhtml = (
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<nav><ol>'
+            '<li><a href="ch2.xhtml">Prologue First</a></li>'
+            '<li><a href="ch1.xhtml">Chapter One</a></li>'
+            "</ol></nav></body></html>"
+        )
+        ch2_xhtml = (
+            '<html><head><style>body{color:red}</style><script>alert(1)</script></head>'
+            '<body onload="evil()">'
+            '<h1 id="top" onclick="alert(2)">Prologue</h1>'
+            '<p class="lead">Safe <em>italic</em> and <strong>bold</strong>.</p>'
+            '<script>window.pwn=1;</script>'
+            '<iframe src="https://evil.example"></iframe>'
+            '<object data="x"></object><embed src="x">'
+            '<link rel="stylesheet" href="x.css">'
+            '<a href="javascript:alert(3)" onclick="x()">Bad Link</a>'
+            '<a href="&#106;avascript:alert(4)">Entity Bad</a>'
+            '<a href="data:text/html,&lt;script&gt;alert(5)&lt;/script&gt;">Data Bad</a>'
+            '<a href="ch1.xhtml#sec2">Good Anchor</a>'
+            '<a href="https://example.org/notes">External</a>'
+            "</body></html>"
+        )
+        ch1_xhtml = "<html><body><h1>Chapter One</h1><p>Content</p></body></html>"
+        with zipfile.ZipFile(epub_path, "w") as zf:
+            zf.writestr("mimetype", "application/epub+zip")
+            zf.writestr("META-INF/container.xml", container_xml)
+            zf.writestr("EPUB/package.opf", package_opf)
+            zf.writestr("EPUB/nav.xhtml", nav_xhtml)
+            zf.writestr("EPUB/ch1.xhtml", ch1_xhtml)
+            zf.writestr("EPUB/ch2.xhtml", ch2_xhtml)
+
+        st_i, _, raw_i = self._req("GET", "/api/ui/preview?info=1&path=ReaderTest.epub", token=self.token)
+        self.assertEqual(st_i, 200)
+        info = json.loads(raw_i)
+        self.assertEqual(info["chapter_count"], 2)
+        # Spine order puts ch2 ("Prologue First") before ch1 ("Chapter One")
+        self.assertEqual(info["chapters"], ["Prologue First", "Chapter One"])
+
+        st_c, _, raw_c = self._req("GET", "/api/ui/preview?path=ReaderTest.epub&chapter=0", token=self.token)
+        self.assertEqual(st_c, 200)
+        ch_data = json.loads(raw_c)
+        self.assertEqual(ch_data["chapter"], 0)
+        self.assertEqual(ch_data["chapter_count"], 2)
+        self.assertEqual(ch_data["title"], "Prologue First")
+        sanitized = ch_data["html"]
+        self.assertIn('<h1 id="top">Prologue</h1>', sanitized)
+        self.assertIn("<p>Safe <em>italic</em> and <strong>bold</strong>.</p>", sanitized)
+        self.assertIn('<a href="#sec2">Good Anchor</a>', sanitized)
+        self.assertIn('href="https://example.org/notes"', sanitized)
+        for bad in ("<script", "<style", "<iframe", "<object", "<embed", "<link", "onclick", "onload", "javascript:", "data:text/html", "alert("):
+            self.assertNotIn(bad, sanitized.lower())
+
+        st_404, _, _ = self._req("GET", "/api/ui/preview?path=ReaderTest.epub&chapter=99", token=self.token)
+        self.assertEqual(st_404, 404)
+
+    def test_upload_mkdir_and_move_with_selection_updates(self) -> None:
+        # Start with explicit selected_paths list
+        st_sel, _, _ = self._req(
+            "POST",
+            "/api/ui/select",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"selected_paths": ["Dune.epub"]}).encode(),
+        )
+        self.assertEqual(st_sel, 200)
+
+        # Create folder
+        st_mk, _, mk_raw = self._req(
+            "POST",
+            "/api/ui/mkdir",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"path": "", "name": "SciFi"}).encode(),
+        )
+        self.assertEqual(st_mk, 200, mk_raw)
+        self.assertTrue((self.lib_dir / "SciFi").is_dir())
+
+        # Reject bad folder names
+        for bad_name in ("../escape", ".hidden", "bad.sdr", "a/b", ""):
+            st_bad, _, _ = self._req(
+                "POST",
+                "/api/ui/mkdir",
+                token=self.token,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"path": "", "name": bad_name}).encode(),
+            )
+            self.assertEqual(st_bad, 400)
+
+        # Multipart upload without auto_sync first so SciFi contains an unselected file
+        boundary = "----LibSyncBoundary123"
+        mp_body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="path"\r\n\r\n'
+            "SciFi\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="Hyperion.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+            "Hyperion text\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        st_mp, _, mp_raw = self._req(
+            "POST",
+            "/api/ui/upload",
+            token=self.token,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            body=mp_body,
+        )
+        self.assertEqual(st_mp, 200, mp_raw)
+        self.assertEqual((self.lib_dir / "SciFi" / "Hyperion.txt").read_bytes(), b"Hyperion text")
+
+        # Raw upload with X-Auto-Sync: 1 into SciFi
+        raw_payload = b"New sci-fi story"
+        st_up, _, up_raw = self._req(
+            "POST",
+            "/api/ui/upload",
+            token=self.token,
+            headers={
+                "X-Upload-Path": "SciFi",
+                "X-Upload-Filename": "Foundation.txt",
+                "X-Auto-Sync": "1",
+            },
+            body=raw_payload,
+        )
+        self.assertEqual(st_up, 200, up_raw)
+        up_res = json.loads(up_raw)
+        self.assertEqual(up_res["path"], "SciFi/Foundation.txt")
+        self.assertTrue(up_res["auto_synced"])
+        self.assertEqual((self.lib_dir / "SciFi" / "Foundation.txt").read_bytes(), raw_payload)
+
+        cfg1 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertIn("SciFi/Foundation.txt", cfg1["selected_paths"])
+        self.assertNotIn("SciFi/Hyperion.txt", cfg1["selected_paths"])
+
+        # Reject traversal / dotfile upload
+        for bad_up_name in ("../evil.txt", ".secret.txt", "book.sdr"):
+            st_bad_u, _, _ = self._req(
+                "POST",
+                "/api/ui/upload",
+                token=self.token,
+                headers={"X-Upload-Path": "", "X-Upload-Filename": bad_up_name},
+                body=b"nope",
+            )
+            self.assertEqual(st_bad_u, 400)
+
+        # Move selected item Dune.epub -> SciFi/Dune.epub and verify selected_paths updates
+        st_mv1, _, mv1_raw = self._req(
+            "POST",
+            "/api/ui/move",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"src": "Dune.epub", "dst_dir": "SciFi"}).encode(),
+        )
+        self.assertEqual(st_mv1, 200, mv1_raw)
+        self.assertFalse((self.lib_dir / "Dune.epub").exists())
+        self.assertTrue((self.lib_dir / "SciFi" / "Dune.epub").is_file())
+        cfg2 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertNotIn("Dune.epub", cfg2["selected_paths"])
+        self.assertIn("SciFi/Dune.epub", cfg2["selected_paths"])
+
+        # Move entire selected folder SciFi -> Manga/SciFi and verify nested selected_paths rewrite
+        st_mv2, _, mv2_raw = self._req(
+            "POST",
+            "/api/ui/move",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"src": "SciFi", "dst_dir": "Manga"}).encode(),
+        )
+        self.assertEqual(st_mv2, 200, mv2_raw)
+        self.assertTrue((self.lib_dir / "Manga" / "SciFi" / "Dune.epub").is_file())
+        cfg3 = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertIn("Manga/SciFi/Dune.epub", cfg3["selected_paths"])
+
+        # Reject moving a folder into itself
+        st_self, _, _ = self._req(
+            "POST",
+            "/api/ui/move",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"src": "Manga", "dst_dir": "Manga/SciFi"}).encode(),
+        )
+        self.assertEqual(st_self, 400)
 
     def test_keepalive_pairing_preview_telemetry_and_token_rotation(self) -> None:
         # Verify HTTP/1.1 Keep-Alive over a single persistent connection
