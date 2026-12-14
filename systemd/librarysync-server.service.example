@@ -1,0 +1,28 @@
+[Unit]
+Description=LibrarySync HTTP Server for KOReader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=librarysync
+Group=librarysync
+WorkingDirectory=/var/lib/librarysync
+Environment=LIBRARYSYNC_CONFIG=/etc/librarysync/server.json
+Environment=LIBRARYSYNC_LIBRARY_DIR=/srv/books
+Environment=LIBRARYSYNC_SIDECARS_DIR=/var/lib/librarysync/sidecars
+Environment=LIBRARYSYNC_CACHE_DIR=/var/cache/librarysync
+Environment=LIBRARYSYNC_BIND=0.0.0.0
+Environment=LIBRARYSYNC_PORT=8093
+ExecStart=/usr/local/bin/librarysync-server serve --quiet-token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/srv/books
+ReadWritePaths=/etc/librarysync /var/lib/librarysync /var/cache/librarysync
+
+[Install]
+WantedBy=multi-user.target

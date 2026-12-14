@@ -1,0 +1,20 @@
+services:
+  librarysync:
+    image: ghcr.io/pierspad/librarysync-server:latest
+    # build: .
+    container_name: librarysync-server
+    restart: unless-stopped
+    ports:
+      - "${LIBRARYSYNC_PORT:-8093}:8093"
+    environment:
+      LIBRARYSYNC_LIBRARY_NAME: "${LIBRARYSYNC_LIBRARY_NAME:-My Library}"
+      LIBRARYSYNC_DEVICE_NAME: "${LIBRARYSYNC_DEVICE_NAME:-E-Reader}"
+      LIBRARYSYNC_MAX_GB: "${LIBRARYSYNC_MAX_GB:-40}"
+      LIBRARYSYNC_RESERVE_GB: "${LIBRARYSYNC_RESERVE_GB:-4}"
+      # Optional: set a fixed token instead of auto-generating on first run
+      # LIBRARYSYNC_TOKEN: "${LIBRARYSYNC_TOKEN:-}"
+    volumes:
+      - "${LIBRARYSYNC_LIBRARY_PATH:-./library}:/data/library:ro"
+      - "./config:/data/config"
+      - "./sidecars:/data/sidecars"
+      - "./cache:/data/cache"

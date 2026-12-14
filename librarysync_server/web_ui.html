@@ -1,0 +1,1073 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LibrarySync</title>
+<style>
+:root{
+  --bg:#0b0f17;--bg-elev:#121824;--card:#161e2e;--card-hover:#1c263a;
+  --line:#263248;--fg:#eef2f7;--muted:#93a1b7;--accent:#4f8cff;--accent-soft:rgba(79,140,255,.16);
+  --ok:#22c55e;--ok-soft:rgba(34,197,94,.14);--warn:#f59e0b;--warn-soft:rgba(245,158,11,.16);
+  --err:#ef4444;--err-soft:rgba(239,68,68,.15);--shadow:0 10px 30px rgba(0,0,0,.35);
+}
+[data-theme="light"]{
+  --bg:#f4f6fa;--bg-elev:#ffffff;--card:#ffffff;--card-hover:#f8fafc;
+  --line:#dce3ee;--fg:#111827;--muted:#5b677d;--accent:#2563eb;--accent-soft:rgba(37,99,235,.1);
+  --ok:#16a34a;--ok-soft:rgba(22,163,74,.12);--warn:#d97706;--warn-soft:rgba(217,119,6,.12);
+  --err:#dc2626;--err-soft:rgba(220,38,38,.12);--shadow:0 10px 26px rgba(15,23,42,.08);
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);line-height:1.45;min-height:100vh}
+.wrap{max-width:1240px;margin:0 auto;padding:18px 16px 64px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px;box-shadow:var(--shadow)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.between{justify-content:space-between}
+.grow{flex:1;min-width:180px}
+h1,h2,h3{margin:0;font-weight:700;letter-spacing:-.01em}
+h1{font-size:1.3rem}
+h2{font-size:1.08rem}
+.muted{color:var(--muted);font-size:.88rem}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.84rem;word-break:break-all}
+.hidden{display:none!important}
+
+input,select,button{font:inherit;border-radius:9px;border:1px solid var(--line);padding:8px 12px;background:var(--bg-elev);color:var(--fg);transition:border-color .15s,background .15s}
+input:focus,select:focus{outline:2px solid var(--accent);border-color:transparent}
+button{cursor:pointer;font-weight:600;display:inline-flex;align-items:center;gap:6px}
+button:hover:not(:disabled){border-color:var(--accent);background:var(--card-hover)}
+button:disabled{opacity:.5;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover:not(:disabled){filter:brightness(1.08);background:var(--accent)}
+button.danger{background:var(--err-soft);border-color:var(--err);color:var(--err)}
+button.sm{padding:5px 10px;font-size:.82rem;border-radius:7px}
+button.icon-btn{padding:6px 10px;font-size:.84rem}
+
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.78rem;font-weight:600;border:1px solid var(--line);background:var(--bg-elev)}
+.pill.accent{color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+.pill.ok{color:var(--ok);border-color:var(--ok);background:var(--ok-soft)}
+.pill.warn{color:var(--warn);border-color:var(--warn);background:var(--warn-soft)}
+.pill.err{color:var(--err);border-color:var(--err);background:var(--err-soft)}
+
+.bar{height:10px;background:var(--bg);border:1px solid var(--line);border-radius:999px;overflow:hidden;margin:10px 0 6px}
+.fill{height:100%;background:var(--ok);transition:width .25s ease}
+.fill.warn{background:var(--warn)}
+.fill.err{background:var(--err)}
+
+.banner{border-left:4px solid var(--accent);background:var(--accent-soft);padding:12px 14px;border-radius:10px;margin-bottom:14px}
+
+.breadcrumbs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:.9rem}
+.crumb{background:none;border:none;padding:3px 7px;color:var(--accent);font-weight:600;border-radius:6px}
+.crumb:hover{background:var(--accent-soft)}
+.crumb.current{color:var(--fg);cursor:default}
+
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--bg-elev)}
+.seg button{border:none;border-radius:0;padding:7px 11px;font-size:.84rem;background:transparent}
+.seg button.active{background:var(--accent);color:#fff}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(196px,1fr));gap:14px;margin-top:12px}
+.book-card{background:var(--bg-elev);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;transition:transform .14s,border-color .14s}
+.book-card:hover{transform:translateY(-2px);border-color:var(--accent)}
+.book-card.selected{border-color:var(--ok)}
+.book-card.partial{border-color:var(--warn)}
+.cover-wrap{position:relative;aspect-ratio:7/10;background:var(--bg);overflow:hidden;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.cover-wrap img{width:100%;height:100%;object-fit:cover;display:block}
+.cover-placeholder{color:var(--muted);font-size:.82rem;padding:12px;text-align:center}
+.fmt-tag{position:absolute;top:8px;left:8px;padding:2px 7px;border-radius:6px;font-size:.7rem;font-weight:700;background:rgba(11,15,23,.78);color:#fff;backdrop-filter:blur(4px);text-transform:uppercase}
+.sync-tag{position:absolute;top:8px;right:8px}
+.card-body{padding:10px 11px;display:flex;flex-direction:column;gap:8px;flex:1;justify-content:space-between}
+.book-title{font-weight:600;font-size:.9rem;line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;cursor:pointer}
+.card-actions{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid var(--line)}
+
+/* Toggle switch */
+.switch{position:relative;display:inline-flex;align-items:center;cursor:pointer;user-select:none}
+.switch input{position:absolute;opacity:0;width:0;height:0}
+.slider{width:38px;height:21px;background:var(--line);border-radius:999px;position:relative;transition:background .18s}
+.slider::after{content:"";position:absolute;top:3px;left:3px;width:15px;height:15px;border-radius:50%;background:#fff;transition:transform .18s}
+.switch input:checked + .slider{background:var(--ok)}
+.switch input:checked + .slider::after{transform:translateX(17px)}
+.switch.partial .slider{background:var(--warn)}
+.switch.partial .slider::after{transform:translateX(8px)}
+
+/* List table */
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);font-size:.9rem}
+th{color:var(--muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.03em}
+tr:hover td{background:var(--card-hover)}
+.thumb-sm{width:34px;height:48px;object-fit:cover;border-radius:5px;border:1px solid var(--line);background:var(--bg);vertical-align:middle}
+
+/* Modal */
+.modal-backdrop{position:fixed;inset:0;background:rgba(4,8,16,.72);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;z-index:100}
+.modal{background:var(--card);border:1px solid var(--line);border-radius:16px;max-width:760px;width:100%;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 24px 60px rgba(0,0,0,.5)}
+.modal.wide{max-width:1040px;height:88vh}
+.modal-head{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}
+.modal-body{padding:18px;overflow:auto;flex:1}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+label.field{display:flex;flex-direction:column;gap:5px;font-size:.86rem;font-weight:600}
+.codebox{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin:8px 0}
+.msg{margin-top:8px;font-size:.88rem;padding:8px 10px;border-radius:8px}
+.msg.err{background:var(--err-soft);color:var(--err)}
+.msg.ok{background:var(--ok-soft);color:var(--ok)}
+.msg.warn{background:var(--warn-soft);color:var(--warn)}
+
+.reader-frame{width:100%;height:68vh;border:1px solid var(--line);border-radius:10px;background:#fff}
+.reader-img{max-width:100%;max-height:68vh;display:block;margin:0 auto;border-radius:8px}
+.reader-text{white-space:pre-wrap;font-family:ui-monospace,Menlo,monospace;font-size:.85rem;background:var(--bg);padding:14px;border-radius:10px;border:1px solid var(--line);max-height:66vh;overflow:auto}
+
+@media (max-width:640px){
+  .grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+  .hide-sm{display:none}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- Login Gate -->
+  <div id="auth-view" class="card" style="max-width:440px;margin:64px auto">
+    <div class="row between" style="margin-bottom:10px">
+      <h1>LibrarySync</h1>
+      <button id="btn-theme-login" type="button" class="sm">Theme</button>
+    </div>
+    <p class="muted" style="margin-top:0">Enter your server Access Token to browse your library, manage e-reader sync selection, and pair KOReader.</p>
+    <form id="auth-form" class="row">
+      <input id="token-input" type="password" placeholder="Access token" autocomplete="current-password" class="grow" required>
+      <button type="submit" class="primary">Unlock</button>
+    </form>
+    <div id="auth-error" class="msg err hidden"></div>
+  </div>
+
+  <!-- App View -->
+  <div id="app-view" class="hidden">
+    <div class="card">
+      <div class="row between">
+        <div class="row" style="gap:10px">
+          <h1 id="hdr-title">LibrarySync</h1>
+          <span id="hdr-device" class="pill accent">E-Reader</span>
+          <span id="hdr-version" class="pill">v0.1.0</span>
+        </div>
+        <div class="row">
+          <button id="btn-pairing" type="button" class="sm">KOReader Pairing</button>
+          <button id="btn-sidecars" type="button" class="sm">.sdr Backups <span id="sidecar-badge" class="pill" style="padding:1px 6px">0</span></button>
+          <button id="btn-settings" type="button" class="sm">Settings</button>
+          <button id="btn-theme" type="button" class="sm">Theme</button>
+          <button id="btn-logout" type="button" class="sm">Lock</button>
+        </div>
+      </div>
+
+      <div style="margin-top:14px">
+        <div class="row between">
+          <span class="muted" id="quota-summary">Selected 0 B / 0 B usable</span>
+          <span class="mono muted" id="quota-reserve">Reserve: 0 B</span>
+        </div>
+        <div class="bar"><div id="quota-fill" class="fill" style="width:0%"></div></div>
+        <div id="quota-warning" class="msg warn hidden"></div>
+      </div>
+    </div>
+
+    <div id="transfer-banner" class="banner hidden">
+      <div class="row between">
+        <div>
+          <strong id="tx-label">Transferring</strong>
+          <div class="muted" id="tx-file"></div>
+        </div>
+        <div class="mono" id="tx-stats"></div>
+      </div>
+      <div class="bar" style="margin-top:8px"><div id="tx-fill" class="fill" style="width:0%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="row between" style="margin-bottom:10px">
+        <div id="breadcrumbs" class="breadcrumbs"></div>
+        <div class="row">
+          <button id="btn-select-all" type="button" class="sm">Select Entire Library</button>
+          <button id="btn-clear-all" type="button" class="sm">Clear Selection</button>
+          <button id="btn-refresh" type="button" class="sm">Refresh</button>
+        </div>
+      </div>
+
+      <div class="row between">
+        <input id="search-input" type="search" placeholder="Search titles or folders..." class="grow">
+        <div class="row">
+          <div class="seg" id="filter-scope">
+            <button type="button" data-scope="all" class="active">All</button>
+            <button type="button" data-scope="selected">Selected</button>
+            <button type="button" data-scope="folders">Folders</button>
+          </div>
+          <select id="filter-format" aria-label="Filter by format">
+            <option value="">All formats</option>
+            <option value="epub">EPUB</option>
+            <option value="pdf">PDF</option>
+            <option value="comic">CBZ / CBR</option>
+            <option value="image">Images</option>
+          </select>
+          <div class="seg" id="view-toggle">
+            <button type="button" data-view="grid" class="active">Grid</button>
+            <button type="button" data-view="list">List</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="status-msg" class="msg hidden"></div>
+      <div id="browser-container"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div id="modal-settings" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>Device &amp; Storage Settings</h2>
+      <button type="button" class="sm" data-close="modal-settings">Close</button>
+    </div>
+    <div class="modal-body">
+      <form id="settings-form">
+        <div class="form-grid">
+          <label class="field">Library Name
+            <input id="set-lib-name" type="text" maxlength="80" required>
+          </label>
+          <label class="field">Device Preset
+            <select id="set-preset"></select>
+          </label>
+          <label class="field">Device Name
+            <input id="set-dev-name" type="text" maxlength="80" required>
+          </label>
+          <label class="field">Total Storage (GiB)
+            <input id="set-max-gb" type="number" min="1" max="2048" step="1" required>
+          </label>
+          <label class="field">System Reserve (GiB)
+            <input id="set-res-gb" type="number" min="0" max="512" step="1" required>
+          </label>
+          <label class="field">Parallel Streams (1–8)
+            <input id="set-parallel" type="number" min="1" max="8" step="1" required>
+          </label>
+        </div>
+        <div class="row between" style="margin-top:16px">
+          <div class="row">
+            <button id="btn-rotate-token" type="button" class="danger sm">Rotate Access Token</button>
+            <span class="muted">Invalidates old token immediately</span>
+          </div>
+          <button type="submit" class="primary">Save Settings</button>
+        </div>
+        <div id="settings-msg" class="msg hidden"></div>
+        <div id="rotated-token-box" class="codebox hidden">
+          <div class="muted">New Access Token (saved in this browser):</div>
+          <div id="rotated-token-val" class="mono"></div>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Pairing Modal -->
+<div id="modal-pairing" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>Pair KOReader (librarysync.koplugin)</h2>
+      <button type="button" class="sm" data-close="modal-pairing">Close</button>
+    </div>
+    <div class="modal-body">
+      <ol style="margin-top:0;padding-left:20px">
+        <li>Install <strong>librarysync.koplugin</strong> in <code>koreader/plugins/</code> and restart KOReader.</li>
+        <li>Open <strong>Tools &rarr; Library Sync &rarr; Quick setup</strong> and paste the <code>lsync://</code> code below (or place <code>client.json</code> into <code>koreader/settings/librarysync/client.json</code>).</li>
+        <li>Tap <strong>Test server connection</strong>, then <strong>Sync library now</strong>.</li>
+      </ol>
+      <div class="muted">Server URLs: <span id="pair-urls" class="mono"></span></div>
+      <div class="codebox mono" id="pair-code">Loading...</div>
+      <div class="row">
+        <button id="btn-copy-pair" type="button" class="primary sm">Copy lsync:// code</button>
+        <button id="btn-dl-client" type="button" class="sm">Download client.json</button>
+        <span id="pair-msg" class="muted"></span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Sidecars Modal -->
+<div id="modal-sidecars" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="modal-head">
+      <h2>.sdr Reading Notes Backups</h2>
+      <button type="button" class="sm" data-close="modal-sidecars">Close</button>
+    </div>
+    <div class="modal-body" id="sidecars-body">
+      <p class="muted">Loading backups...</p>
+    </div>
+  </div>
+</div>
+
+<!-- Preview / Reader Modal -->
+<div id="modal-preview" class="modal-backdrop hidden">
+  <div class="modal wide">
+    <div class="modal-head">
+      <h2 id="preview-title">Preview</h2>
+      <div class="row">
+        <button id="btn-preview-dl" type="button" class="sm">Download</button>
+        <button type="button" class="sm" data-close="modal-preview">Close</button>
+      </div>
+    </div>
+    <div class="modal-body" id="preview-body"></div>
+  </div>
+</div>
+
+<!-- Quota Exceeded Confirm Modal -->
+<div id="modal-quota" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:480px">
+    <div class="modal-head">
+      <h2>Capacity Reserve Exceeded</h2>
+      <button type="button" class="sm" data-close="modal-quota">Cancel</button>
+    </div>
+    <div class="modal-body">
+      <p id="quota-modal-text"></p>
+      <div class="row" style="justify-content:flex-end;margin-top:16px">
+        <button type="button" data-close="modal-quota">Cancel</button>
+        <button id="btn-force-select" type="button" class="primary">Force Select Anyway</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const TOKEN_KEY = "lsync_token";
+  const THEME_KEY = "lsync_theme";
+  const VIEW_KEY = "lsync_view";
+  const GiB = 1024 ** 3;
+  const $ = (id) => document.getElementById(id);
+
+  let state = {
+    overview: null,
+    cwd: "",
+    items: [],
+    breadcrumbs: [],
+    scope: "all",
+    format: "",
+    view: localStorage.getItem(VIEW_KEY) || "grid",
+    blobUrls: [],
+    previewUrls: [],
+    pendingForcePayload: null,
+    comicState: null,
+    pollTimer: null,
+  };
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem(THEME_KEY, theme);
+  }
+  applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+  const toggleTheme = () => applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
+  $("btn-theme").addEventListener("click", toggleTheme);
+  $("btn-theme-login").addEventListener("click", toggleTheme);
+
+  function fmtBytes(b) {
+    if (!b || b < 0) return "0 B";
+    if (b >= GiB) return (b / GiB).toFixed(2) + " GiB";
+    if (b >= 1024 ** 2) return (b / 1024 ** 2).toFixed(1) + " MiB";
+    if (b >= 1024) return (b / 1024).toFixed(0) + " KiB";
+    return b + " B";
+  }
+
+  function showStatus(text, cls = "ok") {
+    const el = $("status-msg");
+    if (!text) { el.classList.add("hidden"); return; }
+    el.textContent = text;
+    el.className = "msg " + cls;
+    el.classList.remove("hidden");
+  }
+
+  function revokeList(arr) {
+    while (arr.length) URL.revokeObjectURL(arr.pop());
+  }
+
+  function lockApp(errText = "") {
+    localStorage.removeItem(TOKEN_KEY);
+    revokeList(state.blobUrls);
+    revokeList(state.previewUrls);
+    if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
+    $("app-view").classList.add("hidden");
+    $("auth-view").classList.remove("hidden");
+    if (errText) {
+      $("auth-error").textContent = errText;
+      $("auth-error").classList.remove("hidden");
+    }
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const token = localStorage.getItem(TOKEN_KEY) || "";
+    const headers = Object.assign({}, opts.headers || {}, { Authorization: "Bearer " + token });
+    const res = await fetch(url, Object.assign({}, opts, { headers }));
+    if (res.status === 401) {
+      lockApp("Invalid or expired access token");
+      throw new Error("Unauthorized");
+    }
+    return res;
+  }
+
+  async function apiJson(url, opts = {}) {
+    const res = await apiFetch(url, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || ("HTTP " + res.status));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function fetchBlobUrl(url, pool) {
+    const res = await apiFetch(url);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const blob = await res.blob();
+    const u = URL.createObjectURL(blob);
+    pool.push(u);
+    return u;
+  }
+
+  function renderOverview(ov) {
+    state.overview = ov;
+    $("hdr-title").textContent = ov.library_name || "LibrarySync";
+    $("hdr-device").textContent = ov.device_name || "E-Reader";
+    $("hdr-version").textContent = "v" + (ov.version || "0.1.0");
+    $("sidecar-badge").textContent = String(ov.sidecars_count || 0);
+
+    const usable = ov.usable_bytes || ov.max_bytes || 1;
+    const selB = ov.selected_bytes || 0;
+    const pct = Math.min(100, (selB / usable) * 100);
+    $("quota-summary").textContent =
+      `Selected ${fmtBytes(selB)} (${ov.selected_files} books) of ${fmtBytes(usable)} usable (${ov.total_library_files} total)`;
+    $("quota-reserve").textContent = `Total ${fmtBytes(ov.max_bytes)} · Reserve ${fmtBytes(ov.reserve_bytes)}`;
+    const fill = $("quota-fill");
+    fill.style.width = pct.toFixed(1) + "%";
+    fill.className = "fill" + (ov.over_max ? " err" : ov.over_usable || pct > 85 ? " warn" : "");
+
+    const warnEl = $("quota-warning");
+    if (ov.over_max) {
+      warnEl.textContent = "Selection exceeds maximum storage capacity! Deselect some items before syncing.";
+      warnEl.className = "msg err";
+      warnEl.classList.remove("hidden");
+    } else if (ov.over_usable) {
+      warnEl.textContent = "Selection uses part of your e-reader safety reserve.";
+      warnEl.className = "msg warn";
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.classList.add("hidden");
+    }
+
+    const tx = ov.transfer || {};
+    const banner = $("transfer-banner");
+    if (tx.active || tx.status === "in_progress") {
+      banner.classList.remove("hidden");
+      $("tx-label").textContent = tx.label || "Sync active";
+      $("tx-file").textContent = tx.active_file || (tx.active_files && tx.active_files[0]) || "";
+      const parts = [`${tx.done_files || 0}/${tx.total_files || 0} files`, `${tx.pct || 0}%`];
+      if (tx.speed_str) parts.push(tx.speed_str);
+      if (tx.eta_str) parts.push("ETA " + tx.eta_str);
+      $("tx-stats").textContent = parts.join(" · ");
+      $("tx-fill").style.width = Math.min(100, tx.pct || 0) + "%";
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  function renderBreadcrumbs() {
+    const el = $("breadcrumbs");
+    el.textContent = "";
+    state.breadcrumbs.forEach((b, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.className = "muted";
+        sep.textContent = "/";
+        el.appendChild(sep);
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "crumb" + (idx === state.breadcrumbs.length - 1 ? " current" : "");
+      btn.textContent = b.name;
+      if (idx < state.breadcrumbs.length - 1) {
+        btn.addEventListener("click", () => loadBrowse(b.path));
+      }
+      el.appendChild(btn);
+    });
+  }
+
+  function filteredItems() {
+    const q = $("search-input").value.trim().toLowerCase();
+    const fmt = state.format;
+    return state.items.filter((it) => {
+      if (q && !it.name.toLowerCase().includes(q)) return false;
+      if (state.scope === "selected" && !it.selected) return false;
+      if (state.scope === "folders" && !it.is_dir) return false;
+      if (fmt) {
+        if (it.is_dir) return false;
+        if (fmt === "comic" && it.ext !== "cbz" && it.ext !== "cbr") return false;
+        else if (fmt === "image" && !["png", "jpg", "jpeg", "webp"].includes(it.ext)) return false;
+        else if (fmt !== "comic" && fmt !== "image" && it.ext !== fmt) return false;
+      }
+      return true;
+    });
+  }
+
+  function makeToggle(item) {
+    const label = document.createElement("label");
+    label.className = "switch" + (item.sync_state === "partial" ? " partial" : "");
+    label.title = item.sync_state === "selected" ? "Synced to e-reader" : item.sync_state === "partial" ? "Partially synced" : "Not synced";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = item.sync_state === "selected";
+    chk.addEventListener("change", () => sendSelection({
+      action: "toggle",
+      path: item.path,
+      selected: chk.checked,
+    }));
+    const slider = document.createElement("span");
+    slider.className = "slider";
+    label.append(chk, slider);
+    return label;
+  }
+
+  function attachCover(imgEl, relPath) {
+    fetchBlobUrl("/api/ui/cover?path=" + encodeURIComponent(relPath), state.blobUrls)
+      .then((u) => { imgEl.src = u; })
+      .catch(() => {});
+  }
+
+  function renderItems() {
+    revokeList(state.blobUrls);
+    const container = $("browser-container");
+    container.textContent = "";
+    const items = filteredItems();
+    if (!items.length) {
+      const p = document.createElement("p");
+      p.className = "muted";
+      p.style.padding = "24px 4px";
+      p.textContent = "No matching items in this folder.";
+      container.appendChild(p);
+      return;
+    }
+
+    if (state.view === "grid") {
+      const grid = document.createElement("div");
+      grid.className = "grid";
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "book-card " + (item.sync_state === "selected" ? "selected" : item.sync_state === "partial" ? "partial" : "");
+
+        const coverWrap = document.createElement("div");
+        coverWrap.className = "cover-wrap";
+        const img = document.createElement("img");
+        img.alt = item.name;
+        img.loading = "lazy";
+        attachCover(img, item.path);
+        coverWrap.appendChild(img);
+
+        const tag = document.createElement("span");
+        tag.className = "fmt-tag";
+        tag.textContent = item.is_dir ? "FOLDER" : item.ext;
+        coverWrap.appendChild(tag);
+
+        const openTarget = () => item.is_dir ? loadBrowse(item.path) : openPreview(item);
+        coverWrap.addEventListener("click", openTarget);
+
+        const body = document.createElement("div");
+        body.className = "card-body";
+
+        const title = document.createElement("div");
+        title.className = "book-title";
+        title.textContent = item.name;
+        title.title = item.name;
+        title.addEventListener("click", openTarget);
+
+        const meta = document.createElement("div");
+        meta.className = "muted";
+        meta.style.fontSize = ".78rem";
+        meta.textContent = item.is_dir
+          ? `${item.files} file(s) · ${fmtBytes(item.bytes)}`
+          : fmtBytes(item.bytes);
+
+        const actions = document.createElement("div");
+        actions.className = "card-actions";
+        actions.appendChild(makeToggle(item));
+
+        const btns = document.createElement("div");
+        btns.className = "row";
+        btns.style.gap = "4px";
+        if (!item.is_dir) {
+          if (item.previewable) {
+            const pBtn = document.createElement("button");
+            pBtn.type = "button";
+            pBtn.className = "sm";
+            pBtn.textContent = "Read";
+            pBtn.addEventListener("click", () => openPreview(item));
+            btns.appendChild(pBtn);
+          }
+          const dBtn = document.createElement("button");
+          dBtn.type = "button";
+          dBtn.className = "sm";
+          dBtn.textContent = "DL";
+          dBtn.title = "Download";
+          dBtn.addEventListener("click", () => downloadBook(item.path, item.name));
+          btns.appendChild(dBtn);
+        } else {
+          const oBtn = document.createElement("button");
+          oBtn.type = "button";
+          oBtn.className = "sm";
+          oBtn.textContent = "Open";
+          oBtn.addEventListener("click", () => loadBrowse(item.path));
+          btns.appendChild(oBtn);
+        }
+        actions.appendChild(btns);
+
+        body.append(title, meta, actions);
+        card.append(coverWrap, body);
+        grid.appendChild(card);
+      }
+      container.appendChild(grid);
+    } else {
+      const table = document.createElement("table");
+      table.innerHTML = `<thead><tr>
+        <th style="width:46px"></th>
+        <th>Title</th>
+        <th>Sync</th>
+        <th class="hide-sm">Type</th>
+        <th class="hide-sm">Size</th>
+        <th style="text-align:right">Actions</th>
+      </tr></thead>`;
+      const tbody = document.createElement("tbody");
+      for (const item of items) {
+        const tr = document.createElement("tr");
+        const tdCov = document.createElement("td");
+        const img = document.createElement("img");
+        img.className = "thumb-sm";
+        img.alt = "";
+        attachCover(img, item.path);
+        tdCov.appendChild(img);
+
+        const tdName = document.createElement("td");
+        const link = document.createElement("button");
+        link.type = "button";
+        link.className = "crumb";
+        link.style.textAlign = "left";
+        link.textContent = (item.is_dir ? "[Folder] " : "") + item.name;
+        link.addEventListener("click", () => item.is_dir ? loadBrowse(item.path) : openPreview(item));
+        tdName.appendChild(link);
+
+        const tdSync = document.createElement("td");
+        tdSync.appendChild(makeToggle(item));
+
+        const tdType = document.createElement("td");
+        tdType.className = "hide-sm mono";
+        tdType.textContent = item.is_dir ? `${item.files} books` : item.ext.toUpperCase();
+
+        const tdSize = document.createElement("td");
+        tdSize.className = "hide-sm mono";
+        tdSize.textContent = fmtBytes(item.bytes);
+
+        const tdAct = document.createElement("td");
+        tdAct.style.textAlign = "right";
+        if (!item.is_dir) {
+          if (item.previewable) {
+            const pBtn = document.createElement("button");
+            pBtn.type = "button";
+            pBtn.className = "sm";
+            pBtn.textContent = "Read";
+            pBtn.style.marginRight = "6px";
+            pBtn.addEventListener("click", () => openPreview(item));
+            tdAct.appendChild(pBtn);
+          }
+          const dBtn = document.createElement("button");
+          dBtn.type = "button";
+          dBtn.className = "sm";
+          dBtn.textContent = "Download";
+          dBtn.addEventListener("click", () => downloadBook(item.path, item.name));
+          tdAct.appendChild(dBtn);
+        } else {
+          const oBtn = document.createElement("button");
+          oBtn.type = "button";
+          oBtn.className = "sm";
+          oBtn.textContent = "Open";
+          oBtn.addEventListener("click", () => loadBrowse(item.path));
+          tdAct.appendChild(oBtn);
+        }
+
+        tr.append(tdCov, tdName, tdSync, tdType, tdSize, tdAct);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      container.appendChild(table);
+    }
+  }
+
+  async function loadBrowse(relPath = state.cwd) {
+    const data = await apiJson("/api/ui/browse?path=" + encodeURIComponent(relPath));
+    state.cwd = data.path;
+    state.items = data.items || [];
+    state.breadcrumbs = data.breadcrumbs || [];
+    $("auth-view").classList.add("hidden");
+    $("app-view").classList.remove("hidden");
+    renderOverview(data.overview);
+    renderBreadcrumbs();
+    renderItems();
+    schedulePoll();
+  }
+
+  async function sendSelection(payload) {
+    try {
+      showStatus("");
+      const ov = await apiJson("/api/ui/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      renderOverview(ov);
+      if (ov.warning) showStatus(ov.warning, "warn");
+      await loadBrowse(state.cwd);
+    } catch (err) {
+      if (err.status === 409 && err.data && err.data.code === "QUOTA_EXCEEDED") {
+        state.pendingForcePayload = Object.assign({}, payload, { force: true });
+        $("quota-modal-text").textContent =
+          `Selecting this would use ${fmtBytes(err.data.total_bytes)}, exceeding your usable limit of ${fmtBytes(err.data.usable_bytes)} (${fmtBytes(err.data.reserve_bytes)} safety reserve).`;
+        $("modal-quota").classList.remove("hidden");
+        await loadBrowse(state.cwd);
+      } else {
+        showStatus(err.message, "err");
+        await loadBrowse(state.cwd);
+      }
+    }
+  }
+
+  async function downloadBook(relPath, filename) {
+    try {
+      const res = await apiFetch("/api/ui/file?download=1&path=" + encodeURIComponent(relPath));
+      if (!res.ok) throw new Error("Download failed (" + res.status + ")");
+      const blob = await res.blob();
+      const u = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = u;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 2000);
+    } catch (err) {
+      showStatus(err.message, "err");
+    }
+  }
+
+  async function openPreview(item) {
+    revokeList(state.previewUrls);
+    state.comicState = null;
+    $("preview-title").textContent = item.name;
+    $("btn-preview-dl").onclick = () => downloadBook(item.path, item.name);
+    const body = $("preview-body");
+    body.innerHTML = `<p class="muted">Loading preview...</p>`;
+    $("modal-preview").classList.remove("hidden");
+
+    try {
+      const info = await apiJson("/api/ui/preview?info=1&path=" + encodeURIComponent(item.path));
+      body.textContent = "";
+      if (info.kind === "pdf") {
+        const u = await fetchBlobUrl("/api/ui/file?download=0&path=" + encodeURIComponent(item.path), state.previewUrls);
+        const frame = document.createElement("iframe");
+        frame.className = "reader-frame";
+        frame.src = u;
+        body.appendChild(frame);
+      } else if (info.kind === "image") {
+        const u = await fetchBlobUrl("/api/ui/file?download=0&path=" + encodeURIComponent(item.path), state.previewUrls);
+        const img = document.createElement("img");
+        img.className = "reader-img";
+        img.src = u;
+        body.appendChild(img);
+      } else if (info.kind === "comic") {
+        state.comicState = { path: item.path, page: 0, pages: info.pages || 0 };
+        renderComicReader(body);
+      } else if (info.kind === "text") {
+        const pre = document.createElement("pre");
+        pre.className = "reader-text";
+        pre.textContent = info.text || "";
+        body.appendChild(pre);
+      } else if (info.kind === "epub") {
+        const wrap = document.createElement("div");
+        wrap.innerHTML = `<div class="row" style="align-items:flex-start;gap:18px">
+          <img id="epub-prev-cov" style="width:160px;border-radius:10px;border:1px solid var(--line)" alt="">
+          <div class="grow">
+            <h3 id="epub-t"></h3>
+            <div id="epub-a" class="muted" style="margin:4px 0 10px"></div>
+            <p id="epub-d" style="margin:0 0 12px"></p>
+            <div class="muted" id="epub-c"></div>
+          </div>
+        </div>`;
+        body.appendChild(wrap);
+        $("epub-t").textContent = info.title || item.name;
+        $("epub-a").textContent = info.author ? "Author: " + info.author : "";
+        $("epub-d").textContent = info.description || "No description embedded. Use Download or sync to KOReader to read.";
+        $("epub-c").textContent = info.chapters && info.chapters.length ? `Sections (${info.chapters.length}+): ` + info.chapters.slice(0, 6).join(", ") : "";
+        fetchBlobUrl("/api/ui/cover?path=" + encodeURIComponent(item.path), state.previewUrls)
+          .then((u) => { const el = $("epub-prev-cov"); if (el) el.src = u; })
+          .catch(() => {});
+      } else {
+        body.innerHTML = `<p class="muted">Inline preview is not available for this format. Use Download to open locally.</p>`;
+      }
+    } catch (err) {
+      body.innerHTML = `<div class="msg err">${err.message}</div>`;
+    }
+  }
+
+  async function renderComicReader(container) {
+    const cs = state.comicState;
+    if (!cs || cs.pages <= 0) {
+      container.innerHTML = `<p class="muted">No readable image pages found in archive.</p>`;
+      return;
+    }
+    container.innerHTML = `
+      <div class="row between" style="margin-bottom:10px">
+        <button id="comic-prev" type="button" class="sm">Prev</button>
+        <span id="comic-counter" class="mono">Page ${cs.page + 1} / ${cs.pages}</span>
+        <button id="comic-next" type="button" class="sm">Next</button>
+      </div>
+      <div style="text-align:center"><img id="comic-img" class="reader-img" alt="Page"></div>`;
+    $("comic-prev").disabled = cs.page <= 0;
+    $("comic-next").disabled = cs.page >= cs.pages - 1;
+    $("comic-prev").onclick = () => { if (cs.page > 0) { cs.page--; renderComicReader(container); } };
+    $("comic-next").onclick = () => { if (cs.page < cs.pages - 1) { cs.page++; renderComicReader(container); } };
+    const u = await fetchBlobUrl(`/api/ui/preview?path=${encodeURIComponent(cs.path)}&page=${cs.page}`, state.previewUrls);
+    const img = $("comic-img");
+    if (img) img.src = u;
+  }
+
+  function schedulePoll() {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    const active = state.overview && state.overview.transfer && state.overview.transfer.active;
+    state.pollTimer = setTimeout(async () => {
+      try {
+        const ov = await apiJson("/api/ui/overview");
+        renderOverview(ov);
+        schedulePoll();
+      } catch (_) {}
+    }, active ? 3000 : 12000);
+  }
+
+  // Event bindings
+  $("auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("auth-error").classList.add("hidden");
+    const tok = $("token-input").value.trim();
+    $("token-input").value = "";
+    localStorage.setItem(TOKEN_KEY, tok);
+    try { await loadBrowse(""); }
+    catch (err) { $("auth-error").textContent = err.message; $("auth-error").classList.remove("hidden"); }
+  });
+
+  $("btn-logout").addEventListener("click", () => lockApp(""));
+  $("btn-refresh").addEventListener("click", () => loadBrowse(state.cwd));
+  $("btn-select-all").addEventListener("click", () => sendSelection({ action: "all" }));
+  $("btn-clear-all").addEventListener("click", () => sendSelection({ action: "clear" }));
+  $("search-input").addEventListener("input", renderItems);
+  $("filter-format").addEventListener("change", (e) => { state.format = e.target.value; renderItems(); });
+
+  $("filter-scope").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-scope]");
+    if (!btn) return;
+    state.scope = btn.dataset.scope;
+    $("filter-scope").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+    renderItems();
+  });
+
+  $("view-toggle").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-view]");
+    if (!btn) return;
+    state.view = btn.dataset.view;
+    localStorage.setItem(VIEW_KEY, state.view);
+    $("view-toggle").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+    renderItems();
+  });
+  $("view-toggle").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
+
+  $("btn-force-select").addEventListener("click", () => {
+    $("modal-quota").classList.add("hidden");
+    if (state.pendingForcePayload) {
+      const p = state.pendingForcePayload;
+      state.pendingForcePayload = null;
+      sendSelection(p);
+    }
+  });
+
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-close");
+      $(id).classList.add("hidden");
+      if (id === "modal-preview") {
+        revokeList(state.previewUrls);
+        state.comicState = null;
+      }
+    });
+  });
+
+  // Settings Modal
+  $("btn-settings").addEventListener("click", () => {
+    const ov = state.overview;
+    if (!ov) return;
+    $("settings-msg").classList.add("hidden");
+    $("rotated-token-box").classList.add("hidden");
+    const sel = $("set-preset");
+    sel.textContent = "";
+    for (const [k, p] of Object.entries(ov.presets || {})) {
+      const opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = p.label;
+      sel.appendChild(opt);
+    }
+    sel.value = ov.preset || "custom";
+    $("set-lib-name").value = ov.library_name || "";
+    $("set-dev-name").value = ov.device_name || "";
+    $("set-max-gb").value = Math.round((ov.max_bytes || 40 * GiB) / GiB);
+    $("set-res-gb").value = Math.round((ov.reserve_bytes || 0) / GiB);
+    $("set-parallel").value = ov.parallel_downloads || 4;
+    $("modal-settings").classList.remove("hidden");
+  });
+
+  $("set-preset").addEventListener("change", () => {
+    const ov = state.overview;
+    const p = ov && ov.presets && ov.presets[$("set-preset").value];
+    if (p && $("set-preset").value !== "custom") {
+      $("set-dev-name").value = p.device_name;
+      $("set-max-gb").value = Math.round(p.max_bytes / GiB);
+      $("set-res-gb").value = Math.round(p.reserve_bytes / GiB);
+    }
+  });
+
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = $("settings-msg");
+    msg.classList.add("hidden");
+    try {
+      const ov = await apiJson("/api/ui/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          library_name: $("set-lib-name").value.trim(),
+          device_name: $("set-dev-name").value.trim(),
+          preset: $("set-preset").value,
+          max_bytes: Number($("set-max-gb").value) * GiB,
+          reserve_bytes: Number($("set-res-gb").value) * GiB,
+          parallel_downloads: Number($("set-parallel").value),
+        }),
+      });
+      renderOverview(ov);
+      msg.textContent = "Settings saved.";
+      msg.className = "msg ok";
+      msg.classList.remove("hidden");
+    } catch (err) {
+      msg.textContent = err.message;
+      msg.className = "msg err";
+      msg.classList.remove("hidden");
+    }
+  });
+
+  $("btn-rotate-token").addEventListener("click", async () => {
+    if (!confirm("Rotate Access Token? Connected e-readers will need the new pairing code.")) return;
+    try {
+      const ov = await apiJson("/api/ui/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rotate_token: true }),
+      });
+      if (ov.new_token) {
+        localStorage.setItem(TOKEN_KEY, ov.new_token);
+        $("rotated-token-val").textContent = ov.new_token;
+        $("rotated-token-box").classList.remove("hidden");
+      }
+      renderOverview(ov);
+    } catch (err) {
+      $("settings-msg").textContent = err.message;
+      $("settings-msg").className = "msg err";
+      $("settings-msg").classList.remove("hidden");
+    }
+  });
+
+  // Pairing Modal
+  let lastPairing = null;
+  $("btn-pairing").addEventListener("click", async () => {
+    $("pair-msg").textContent = "";
+    $("modal-pairing").classList.remove("hidden");
+    try {
+      lastPairing = await apiJson("/api/ui/pairing");
+      $("pair-urls").textContent = (lastPairing.urls || []).join(", ");
+      $("pair-code").textContent = lastPairing.pairing_code || "";
+    } catch (err) {
+      $("pair-code").textContent = err.message;
+    }
+  });
+
+  $("btn-copy-pair").addEventListener("click", async () => {
+    if (!lastPairing) return;
+    await navigator.clipboard.writeText(lastPairing.pairing_code);
+    $("pair-msg").textContent = "Copied!";
+  });
+
+  $("btn-dl-client").addEventListener("click", () => {
+    if (!lastPairing) return;
+    const blob = new Blob([JSON.stringify(lastPairing.client_config, null, 2) + "\n"], { type: "application/json" });
+    const u = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = u;
+    a.download = "client.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 2000);
+  });
+
+  // Sidecars Modal
+  $("btn-sidecars").addEventListener("click", async () => {
+    const body = $("sidecars-body");
+    body.innerHTML = `<p class="muted">Loading backups...</p>`;
+    $("modal-sidecars").classList.remove("hidden");
+    try {
+      const data = await apiJson("/api/ui/sidecars");
+      const list = data.sidecars || [];
+      if (!list.length) {
+        body.innerHTML = `<p class="muted">No .sdr note backups uploaded yet.</p>`;
+        return;
+      }
+      const table = document.createElement("table");
+      table.innerHTML = `<thead><tr><th>Archive</th><th>Date</th><th>Size</th><th style="text-align:right">Download</th></tr></thead>`;
+      const tb = document.createElement("tbody");
+      for (const sc of list) {
+        const tr = document.createElement("tr");
+        const dt = new Date((sc.mtime || 0) * 1000).toLocaleString();
+        tr.innerHTML = `<td class="mono">${sc.name}</td><td class="muted">${dt}</td><td class="mono">${fmtBytes(sc.size)}</td>`;
+        const td = document.createElement("td");
+        td.style.textAlign = "right";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sm";
+        btn.textContent = "Download";
+        btn.addEventListener("click", async () => {
+          const res = await apiFetch("/api/ui/sidecar?name=" + encodeURIComponent(sc.name));
+          const blob = await res.blob();
+          const u = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = u;
+          a.download = sc.name;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(u), 2000);
+        });
+        td.appendChild(btn);
+        tr.appendChild(td);
+        tb.appendChild(tr);
+      }
+      table.appendChild(tb);
+      body.textContent = "";
+      body.appendChild(table);
+    } catch (err) {
+      body.innerHTML = `<div class="msg err">${err.message}</div>`;
+    }
+  });
+
+  if (localStorage.getItem(TOKEN_KEY)) {
+    loadBrowse("").catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

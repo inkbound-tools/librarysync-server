@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "librarysync-server"
+version = "0.1.0"
+description = "Self-hosted HTTP/1.1 e-book and comic sync server with Web UI for KOReader"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Pierpaolo Spadafora (pierspad)" }
+]
+keywords = ["koreader", "ereader", "epub", "pdf", "cbz", "sync", "self-hosted"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Internet :: WWW/HTTP :: HTTP Servers",
+]
+dependencies = []
+
+[project.optional-dependencies]
+covers = ["Pillow>=10.0"]
+
+[project.scripts]
+librarysync-server = "librarysync_server.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["librarysync_server*"]
+
+[tool.setuptools.package-data]
+librarysync_server = ["web_ui.html"]

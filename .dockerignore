@@ -1,0 +1,16 @@
+.git
+.github
+tests
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.venv
+node_modules
+config
+sidecars
+cache
+library
+server.json
+*.tar
+.DS_Store
