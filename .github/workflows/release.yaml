@@ -75,8 +75,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/pierspad/librarysync-server:latest
-            ghcr.io/pierspad/librarysync-server:v${{ steps.meta.outputs.version }}
+            ghcr.io/inkbound-tools/librarysync-server:latest
+            ghcr.io/inkbound-tools/librarysync-server:v${{ steps.meta.outputs.version }}
 
       - name: Bring stable history back to dev when it can fast-forward
         if: github.ref == 'refs/heads/main'
