@@ -1,4 +1,4 @@
-# LibrarySync Server
+# <img src="icon.png" alt="" height="42" align="absmiddle"> LibrarySync Server
 
 [![Release](https://img.shields.io/github/v/release/inkbound-tools/librarysync-server)](https://github.com/inkbound-tools/librarysync-server/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/inkbound-tools/librarysync-server/ci.yaml?label=CI)](https://github.com/inkbound-tools/librarysync-server/actions/workflows/ci.yaml)
