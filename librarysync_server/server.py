@@ -776,7 +776,8 @@ class Library:
         with self.lock:
             self._maybe_reload_config()
             norm, _, _ = self._resolve_library_target(rel_path)
-            return self.covers.get_cover(norm)
+            covers = self.covers
+        return covers.get_cover(norm)
 
     def _invalidate_cover_and_ancestors(self, norm_rel: str) -> None:
         cur = norm_rel
@@ -1754,6 +1755,86 @@ class Library:
             res["selected_bytes"] = int(cand_snap["total_bytes"])
             return res
 
+    def browse_server_fs(self, raw_path: str = "", *, show_hidden: bool = False) -> dict:
+        """Safely list server directories so admins can pick library_dir from the Web UI."""
+        with self.lock:
+            self._maybe_reload_config()
+            cur_lib = self.canonical
+            in_container = (
+                Path("/.dockerenv").exists()
+                or Path("/run/.containerenv").exists()
+                or bool(self._disk_path_values.get("library_dir"))
+            )
+
+        cleaned = (raw_path or "").strip()
+        cand = Path(cleaned).expanduser() if cleaned else cur_lib
+        try:
+            cand = cand.resolve()
+        except OSError:
+            cand = cur_lib
+
+        while cand != cand.parent and not (cand.exists() and cand.is_dir()):
+            cand = cand.parent
+        if not (cand.exists() and cand.is_dir()):
+            cand = cur_lib if cur_lib.is_dir() else Path("/")
+
+        dirs: list[dict] = []
+        read_error: str | None = None
+        try:
+            with os.scandir(cand) as it:
+                for entry in it:
+                    name = entry.name
+                    if not show_hidden and name.startswith("."):
+                        continue
+                    try:
+                        if not entry.is_dir(follow_symlinks=True):
+                            continue
+                        readable = os.access(entry.path, os.R_OK | os.X_OK)
+                    except OSError:
+                        continue
+                    dirs.append({
+                        "name": name,
+                        "path": str(Path(entry.path)),
+                        "readable": readable,
+                    })
+        except OSError as exc:
+            read_error = str(exc)
+
+        dirs.sort(key=lambda d: natural_sort_key(d["name"]))
+
+        shortcuts: list[dict] = []
+        seen_paths: set[str] = set()
+
+        def add_shortcut(kind: str, label: str, p: Path) -> None:
+            try:
+                rp = str(p.resolve())
+            except OSError:
+                rp = str(p)
+            if rp in seen_paths or not Path(rp).is_dir():
+                return
+            seen_paths.add(rp)
+            shortcuts.append({"kind": kind, "label": label, "path": rp})
+
+        add_shortcut("library", "Library", cur_lib)
+        add_shortcut("home", "Home", Path.home())
+        add_shortcut("root", "/", Path("/"))
+        if Path("/books").is_dir():
+            add_shortcut("folder", "/books", Path("/books"))
+
+        parent_str = str(cand.parent) if cand.parent != cand else None
+        out = {
+            "ok": True,
+            "path": str(cand),
+            "parent": parent_str,
+            "current_library_dir": str(cur_lib),
+            "in_container": in_container,
+            "shortcuts": shortcuts,
+            "dirs": dirs,
+        }
+        if read_error:
+            out["error"] = read_error
+        return out
+
     def update_settings(self, payload: dict, device_id: str | None = None) -> dict:
         with self.lock:
             self._maybe_reload_config()
@@ -1817,6 +1898,46 @@ class Library:
                 ignore_changed = parsed_ignore != new_ignore_paths
                 new_ignore_paths = parsed_ignore
 
+            library_dir_changed = False
+            if "library_dir" in payload and payload["library_dir"] is not None:
+                raw_dir = str(payload["library_dir"]).strip()
+                if not raw_dir:
+                    raise ValueError("library_dir cannot be empty")
+                try:
+                    cand_dir = Path(raw_dir).expanduser().resolve()
+                except OSError as exc:
+                    raise ValueError(f"Invalid library directory path: {raw_dir}") from exc
+                if not cand_dir.exists() or not cand_dir.is_dir() or not os.access(cand_dir, os.R_OK | os.X_OK):
+                    raise ValueError(f"Library directory does not exist or is not accessible: {cand_dir}")
+                if cand_dir != self.canonical:
+                    self.config["library_dir"] = str(cand_dir)
+                    self._disk_path_values.pop("library_dir", None)
+                    self.canonical = cand_dir
+                    if not self.config.get("selection_dir"):
+                        self.selection = cand_dir
+                    # Prune per-device selected_paths that no longer exist under the new root
+                    for d_id, d_cfg in (self.config.get("devices") or {}).items():
+                        sel = d_cfg.get("selected_paths")
+                        if isinstance(sel, list) and sel != ["*"]:
+                            kept: list[str] = []
+                            for rel_item in sel:
+                                try:
+                                    resolve_under_root(cand_dir, rel_item)
+                                    kept.append(rel_item)
+                                except (ValueError, OSError):
+                                    pass
+                            d_cfg["selected_paths"] = kept
+                            if d_id == self.default_device_id:
+                                self.config["selected_paths"] = list(kept)
+                    if isinstance(self.config["devices"][did].get("selected_paths"), list):
+                        new_dev["selected_paths"] = list(self.config["devices"][did]["selected_paths"])
+                    self.covers = CoverCache(self.canonical, self.cache_dir, is_ignored=self.is_ignored_rel)
+                    self._ignore_file_sig = self._read_ignore_sig()
+                    self.entries = {}
+                    self.snapshot = None
+                    self.last_scan = 0.0
+                    library_dir_changed = True
+
             new_nb_fmt = normalize_notebook_export_format(self.config.get("notebook_export_format"), allow_ask=True)
             if "notebook_export_format" in payload and payload["notebook_export_format"] is not None:
                 cand_fmt = str(payload["notebook_export_format"]).strip().casefold()
@@ -1828,11 +1949,12 @@ class Library:
             self.config["ignore_paths"] = new_ignore_paths
             self.config["notebook_export_format"] = new_nb_fmt
             self.config["devices"][did] = new_dev
-            if ignore_changed:
+            if ignore_changed or library_dir_changed:
                 self._snapshots.clear()
                 self._entries.clear()
                 self._last_scans.clear()
-                self._prune_ignored_hashes()
+                if ignore_changed:
+                    self._prune_ignored_hashes()
             else:
                 self._snapshots.pop(did, None)
                 self._entries.pop(did, None)
@@ -1841,6 +1963,8 @@ class Library:
             out = self.overview(device_id=did)
             if new_token is not None:
                 out["new_token"] = new_token
+            if library_dir_changed:
+                out["library_dir_changed"] = True
             return out
 
     def _generate_unique_token(self) -> str:
@@ -3689,6 +3813,10 @@ def make_handler(library: Library):
                     elif path == "/api/ui/browse":
                         rel = (qs.get("path") or [""])[0]
                         self.json_response(200, library.browse(rel, device_id=dev_param), compress=True)
+                    elif path == "/api/ui/fs/browse":
+                        raw = (qs.get("path") or [""])[0]
+                        show_hidden = (qs.get("hidden") or ["0"])[0] in ("1", "true", "yes")
+                        self.json_response(200, library.browse_server_fs(raw, show_hidden=show_hidden), compress=True)
                     elif path == "/api/ui/tree":
                         self.json_response(200, library.folder_tree(device_id=dev_param), compress=True)
                     elif path == "/api/ui/search":

@@ -212,6 +212,10 @@
     coverTarget: "",
     coverPendingFile: null,
     coverPreviewBlob: null,
+    browseCache: new Map(),
+    browseAbortCtrl: null,
+    browseSeq: 0,
+    coverAbortCtrl: null,
     scope: "all",
     format: "",
     sort: localStorage.getItem(SORT_KEY) || "name",
@@ -289,6 +293,10 @@
     }
   }
 
+  function invalidateBrowseCache() {
+    state.browseCache.clear();
+  }
+
   function currentSourceItems() {
     return state.searchQuery ? state.searchItems : state.items;
   }
@@ -356,6 +364,12 @@
 
   function lockApp(errText = "") {
     localStorage.removeItem(TOKEN_KEY);
+    abortPendingCovers();
+    if (state.browseAbortCtrl) {
+      try { state.browseAbortCtrl.abort(); } catch (_) {}
+      state.browseAbortCtrl = null;
+    }
+    invalidateBrowseCache();
     clearCoverCache("");
     clearMultiSelection();
     if (reader) reader.reset();
@@ -810,34 +824,82 @@
       }, { rootMargin: "240px" })
     : null;
 
+  let coverQueue = [];
+  let activeCoverFetches = 0;
+  let coverQueueGen = 0;
+  const MAX_CONCURRENT_COVERS = 4;
+
+  function abortPendingCovers() {
+    coverQueue.length = 0;
+    coverQueueGen++;
+    activeCoverFetches = 0;
+    if (coverObserver) {
+      try { coverObserver.disconnect(); } catch (_) {}
+    }
+    if (state.coverAbortCtrl) {
+      try { state.coverAbortCtrl.abort(); } catch (_) {}
+    }
+    state.coverAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    for (const [k, v] of Array.from(state.coverCache.entries())) {
+      if (v && !v.url) state.coverCache.delete(k);
+    }
+  }
+
+  function pumpCoverQueue() {
+    while (activeCoverFetches < MAX_CONCURRENT_COVERS && coverQueue.length > 0) {
+      const job = coverQueue.shift();
+      if (!job || !job.imgEl.isConnected || job.gen !== coverQueueGen) continue;
+      const cacheKey = job.cacheKey;
+      const cached = state.coverCache.get(cacheKey);
+      if (cached && cached.url) {
+        job.imgEl.src = cached.url;
+        continue;
+      }
+      activeCoverFetches++;
+      const url = coverUrl(job.itemOrPath);
+      const fetchOpts = url.includes("&v=") ? { cache: "force-cache" } : {};
+      if (state.coverAbortCtrl) fetchOpts.signal = state.coverAbortCtrl.signal;
+      let prom = cached && cached.promise;
+      if (!prom) {
+        prom = apiFetch(url, fetchOpts)
+          .then((res) => {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.blob();
+          })
+          .then((blob) => {
+            const objUrl = URL.createObjectURL(blob);
+            state.coverCache.set(cacheKey, { url: objUrl, promise: null });
+            return objUrl;
+          })
+          .catch((err) => {
+            const cur = state.coverCache.get(cacheKey);
+            if (cur && !cur.url) state.coverCache.delete(cacheKey);
+            throw err;
+          });
+        state.coverCache.set(cacheKey, { url: null, promise: prom });
+      }
+      prom
+        .then((u) => {
+          if (job.imgEl.isConnected && job.gen === coverQueueGen) job.imgEl.src = u;
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (job.gen === coverQueueGen) {
+            activeCoverFetches = Math.max(0, activeCoverFetches - 1);
+            pumpCoverQueue();
+          }
+        });
+    }
+  }
+
   function fetchCoverNow(imgEl, itemOrPath, cacheKey) {
     const cached = state.coverCache.get(cacheKey);
     if (cached && cached.url) {
       if (imgEl.isConnected) imgEl.src = cached.url;
       return;
     }
-    const url = coverUrl(itemOrPath);
-    let prom = cached && cached.promise;
-    if (!prom) {
-      prom = apiFetch(url, url.includes("&v=") ? { cache: "force-cache" } : {})
-        .then((res) => {
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          return res.blob();
-        })
-        .then((blob) => {
-          const objUrl = URL.createObjectURL(blob);
-          state.coverCache.set(cacheKey, { url: objUrl, promise: null });
-          return objUrl;
-        })
-        .catch((err) => {
-          state.coverCache.delete(cacheKey);
-          throw err;
-        });
-      state.coverCache.set(cacheKey, { url: null, promise: prom });
-    }
-    prom.then((u) => {
-      if (imgEl.isConnected) imgEl.src = u;
-    }).catch(() => {});
+    coverQueue.push({ imgEl, itemOrPath, cacheKey, gen: coverQueueGen });
+    pumpCoverQueue();
   }
 
   function attachCover(imgEl, itemOrPath) {
@@ -1616,42 +1678,89 @@
     }
   }
 
-  async function loadBrowse(relPath = state.cwd) {
+  async function loadBrowse(relPath = state.cwd, opts = {}) {
     const prevCwd = state.cwd;
+    const force = !!opts.force;
+    const targetPath = relPath || "";
     clearSearchState();
+    abortPendingCovers();
+
+    const seq = ++state.browseSeq;
+    if (state.browseAbortCtrl) {
+      try { state.browseAbortCtrl.abort(); } catch (_) {}
+    }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    state.browseAbortCtrl = ctrl;
+    const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
+
+    const cacheKey = `${state.deviceId || "default"}::${targetPath}`;
+    const cached = !force ? state.browseCache.get(cacheKey) : null;
+    if (cached) {
+      if (cached.path !== prevCwd) clearMultiSelection();
+      state.cwd = cached.path;
+      state.items = cached.items || [];
+      state.breadcrumbs = cached.breadcrumbs || [];
+      $("auth-view").classList.add("hidden");
+      $("app-view").classList.remove("hidden");
+      renderOverview(cached.overview);
+      renderDevicesBar();
+      renderBreadcrumbs();
+      renderItems();
+    }
+
     let data;
     try {
-      data = await apiJson("/api/ui/browse?path=" + encodeURIComponent(relPath) + "&device=" + encodeURIComponent(state.deviceId || "default"));
+      data = await apiJson(
+        "/api/ui/browse?path=" + encodeURIComponent(targetPath) + "&device=" + encodeURIComponent(state.deviceId || "default"),
+        fetchOpts
+      );
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       if (err.status === 404 && state.deviceId !== "default") {
         state.deviceId = "default";
         localStorage.setItem(DEVICE_KEY, "default");
-        data = await apiJson("/api/ui/browse?path=" + encodeURIComponent(relPath) + "&device=default");
+        data = await apiJson(
+          "/api/ui/browse?path=" + encodeURIComponent(targetPath) + "&device=default",
+          fetchOpts
+        );
       } else {
+        if (cached) return;
         throw err;
       }
     }
-    if (data.path !== prevCwd) clearMultiSelection();
+    if (seq !== state.browseSeq) return;
+    const finalKey = `${state.deviceId || "default"}::${data.path || ""}`;
+    state.browseCache.set(finalKey, data);
+
+    const unchanged = !!(cached && cached.path === data.path && JSON.stringify(cached.items || []) === JSON.stringify(data.items || []));
+    if (data.path !== state.cwd) clearMultiSelection();
     state.cwd = data.path;
     state.items = data.items || [];
     state.breadcrumbs = data.breadcrumbs || [];
     $("auth-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
     renderOverview(data.overview);
-    await refreshDevices();
-    renderBreadcrumbs();
-    renderItems();
+    if (!state.devices.length || opts.refreshDevices) {
+      await refreshDevices();
+    } else {
+      renderDevicesBar();
+    }
+    if (!unchanged) {
+      renderBreadcrumbs();
+      renderItems();
+    }
     schedulePoll();
   }
 
-  async function refreshCurrentView() {
+  async function refreshCurrentView(opts = {}) {
+    invalidateBrowseCache();
     if (state.searchQuery) {
       const ov = await apiJson("/api/ui/overview" + devQuery());
       renderOverview(ov);
       await refreshDevices();
       await runSearch(state.searchQuery);
     } else {
-      await loadBrowse(state.cwd);
+      await loadBrowse(state.cwd, Object.assign({ force: true, refreshDevices: true }, opts));
     }
   }
 
@@ -1926,7 +2035,8 @@
         localStorage.setItem(DEVICE_KEY, res.device.id);
       }
       showStatus(t("dev.created", { name: (res.device && res.device.name) || name }), "ok");
-      await loadBrowse(state.cwd);
+      invalidateBrowseCache();
+      await loadBrowse(state.cwd, { force: true, refreshDevices: true });
     } catch (err) {
       msg.textContent = err.message;
       msg.className = "msg err";
@@ -2132,7 +2242,8 @@
         : t("up.done", { count: doneCount });
       msg.className = "msg " + (warnings.length ? "warn" : "ok");
       msg.classList.remove("hidden");
-      await loadBrowse(state.cwd);
+      invalidateBrowseCache();
+      await loadBrowse(state.cwd, { force: true, refreshDevices: true });
     } catch (err) {
       msg.textContent = err.message;
       msg.className = "msg err";
@@ -2353,7 +2464,8 @@
       });
       $("modal-mkdir").classList.add("hidden");
       showStatus(t("mkdir.created"), "ok");
-      await loadBrowse(state.cwd);
+      invalidateBrowseCache();
+      await loadBrowse(state.cwd, { force: true, refreshDevices: true });
     } catch (err) {
       msg.textContent = err.message;
       msg.className = "msg err";
@@ -2823,6 +2935,7 @@
     sel.value = ov.preset || "custom";
     syncCustomSelect(sel);
     $("set-lib-name").value = ov.library_name || "";
+    if ($("set-lib-dir")) $("set-lib-dir").value = ov.library_dir || "";
     $("set-dev-name").value = ov.device_name || "";
     $("set-max-gb").value = Math.round((ov.max_bytes || 40 * GiB) / GiB);
     $("set-res-gb").value = Math.round((ov.reserve_bytes || 0) / GiB);
@@ -2862,30 +2975,43 @@
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter((line) => line && !line.startsWith("#"));
+      const payload = {
+        device_id: state.deviceId,
+        library_name: $("set-lib-name").value.trim(),
+        device_name: $("set-dev-name").value.trim(),
+        preset: $("set-preset").value,
+        max_bytes: Number($("set-max-gb").value) * GiB,
+        reserve_bytes: Number($("set-res-gb").value) * GiB,
+        parallel_downloads: Number($("set-parallel").value),
+        notebook_export_format: $("set-nb-fmt") ? $("set-nb-fmt").value : "ask",
+        ignore_paths: ignorePaths,
+      };
+      if ($("set-lib-dir") && $("set-lib-dir").value.trim()) {
+        payload.library_dir = $("set-lib-dir").value.trim();
+      }
       const ov = await apiJson("/api/ui/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          device_id: state.deviceId,
-          library_name: $("set-lib-name").value.trim(),
-          device_name: $("set-dev-name").value.trim(),
-          preset: $("set-preset").value,
-          max_bytes: Number($("set-max-gb").value) * GiB,
-          reserve_bytes: Number($("set-res-gb").value) * GiB,
-          parallel_downloads: Number($("set-parallel").value),
-          notebook_export_format: $("set-nb-fmt") ? $("set-nb-fmt").value : "ask",
-          ignore_paths: ignorePaths,
-        }),
+        body: JSON.stringify(payload),
       });
       $("set-ignore-paths").value = Array.isArray(ov.ignore_paths) ? ov.ignore_paths.join("\n") : "";
+      if ($("set-lib-dir") && ov.library_dir) $("set-lib-dir").value = ov.library_dir;
       renderOverview(ov);
-      try {
-        await loadBrowse(state.cwd);
-      } catch (browseErr) {
-        if (state.cwd) {
-          await loadBrowse("");
-        } else {
-          throw browseErr;
+      invalidateBrowseCache();
+      if (ov.library_dir_changed) {
+        abortPendingCovers();
+        clearCoverCache("");
+        state.cwd = "";
+        await loadBrowse("", { force: true, refreshDevices: true });
+      } else {
+        try {
+          await loadBrowse(state.cwd, { force: true, refreshDevices: true });
+        } catch (browseErr) {
+          if (state.cwd) {
+            await loadBrowse("", { force: true, refreshDevices: true });
+          } else {
+            throw browseErr;
+          }
         }
       }
       msg.textContent = t("settings.saved");
@@ -2972,7 +3098,8 @@
           state.deviceId = "default";
           localStorage.setItem(DEVICE_KEY, "default");
           showStatus(t("dev.deleted", { name: deletedName }), "ok");
-          await loadBrowse(state.cwd);
+          invalidateBrowseCache();
+          await loadBrowse(state.cwd, { force: true, refreshDevices: true });
         } catch (err) {
           $("settings-msg").textContent = err.message;
           $("settings-msg").className = "msg err";
@@ -3135,7 +3262,119 @@
     }
   });
 
+  // Server Directory Chooser (#modal-fs-picker)
+  let fsPickerState = { currentPath: "", parent: null };
+
+  function shortcutLabel(sc) {
+    if (sc.kind === "library") return t("fs.shortcutLibrary");
+    if (sc.kind === "home") return t("fs.shortcutHome");
+    if (sc.kind === "root") return t("fs.shortcutRoot");
+    return sc.label;
+  }
+
+  async function loadFsPickerPath(rawPath) {
+    const msg = $("fs-msg");
+    const listEl = $("fs-dir-list");
+    if (msg) msg.classList.add("hidden");
+    try {
+      const showHidden = !!($("fs-show-hidden") && $("fs-show-hidden").checked);
+      const data = await apiJson(
+        "/api/ui/fs/browse?path=" + encodeURIComponent(rawPath || "") + "&hidden=" + (showHidden ? "1" : "0")
+      );
+      fsPickerState.currentPath = data.path || "/";
+      fsPickerState.parent = data.parent || null;
+      if ($("fs-path-input")) $("fs-path-input").value = fsPickerState.currentPath;
+      if ($("btn-fs-up")) $("btn-fs-up").disabled = !fsPickerState.parent;
+      if ($("fs-cur-label")) $("fs-cur-label").textContent = data.current_library_dir || "";
+      if ($("fs-container-note")) $("fs-container-note").classList.toggle("hidden", !data.in_container);
+
+      const scEl = $("fs-shortcuts");
+      if (scEl) {
+        scEl.textContent = "";
+        for (const sc of (data.shortcuts || [])) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "sm" + (sc.path === fsPickerState.currentPath ? " primary" : "");
+          b.append(iconSvg("folder", 13), document.createTextNode(shortcutLabel(sc)));
+          b.addEventListener("click", () => loadFsPickerPath(sc.path));
+          scEl.appendChild(b);
+        }
+      }
+
+      if (listEl) {
+        listEl.textContent = "";
+        const dirs = data.dirs || [];
+        if (!dirs.length) {
+          const empty = document.createElement("div");
+          empty.className = "muted";
+          empty.style.padding = "18px 14px";
+          empty.textContent = t("fs.empty");
+          listEl.appendChild(empty);
+        } else {
+          for (const d of dirs) {
+            const row = document.createElement("button");
+            row.type = "button";
+            row.className = "fs-row" + (d.path === data.current_library_dir ? " active" : "");
+            row.disabled = d.readable === false;
+            const nm = document.createElement("span");
+            nm.className = "fs-row-name";
+            nm.textContent = d.name;
+            row.append(iconSvg("folder", 15), nm, iconSvg("chev-right", 14));
+            row.addEventListener("click", () => loadFsPickerPath(d.path));
+            listEl.appendChild(row);
+          }
+        }
+      }
+      if (data.error && msg) {
+        msg.textContent = data.error;
+        msg.className = "msg warn";
+        msg.classList.remove("hidden");
+      }
+    } catch (err) {
+      if (msg) {
+        msg.textContent = err.message;
+        msg.className = "msg err";
+        msg.classList.remove("hidden");
+      }
+    }
+  }
+
+  if ($("btn-browse-lib-dir")) {
+    $("btn-browse-lib-dir").addEventListener("click", () => {
+      const start = ($("set-lib-dir") && $("set-lib-dir").value.trim()) || (state.overview && state.overview.library_dir) || "";
+      $("modal-fs-picker").classList.remove("hidden");
+      loadFsPickerPath(start);
+    });
+  }
+  if ($("btn-fs-up")) {
+    $("btn-fs-up").addEventListener("click", () => {
+      if (fsPickerState.parent) loadFsPickerPath(fsPickerState.parent);
+    });
+  }
+  if ($("btn-fs-go")) {
+    $("btn-fs-go").addEventListener("click", () => loadFsPickerPath($("fs-path-input").value));
+  }
+  if ($("fs-path-input")) {
+    $("fs-path-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        loadFsPickerPath($("fs-path-input").value);
+      }
+    });
+  }
+  if ($("fs-show-hidden")) {
+    $("fs-show-hidden").addEventListener("change", () => loadFsPickerPath(fsPickerState.currentPath));
+  }
+  if ($("btn-fs-select")) {
+    $("btn-fs-select").addEventListener("click", () => {
+      if ($("set-lib-dir") && fsPickerState.currentPath) {
+        $("set-lib-dir").value = fsPickerState.currentPath;
+      }
+      closeModal("modal-fs-picker");
+    });
+  }
+
   if (localStorage.getItem(TOKEN_KEY)) {
-    loadBrowse("").catch(() => {});
+    loadBrowse("", { refreshDevices: true }).catch(() => {});
   }
 })();

@@ -231,7 +231,7 @@
 
 <!-- Settings Modal -->
 <div id="modal-settings" class="modal-backdrop hidden">
-  <div class="modal">
+  <div class="modal" style="max-width:820px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="settings"></span><span data-i18n="settings.title">Device &amp; Storage Settings</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-settings" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -266,6 +266,14 @@
             </select>
           </label>
         </div>
+        <div class="field" style="margin-top:12px">
+          <label class="field" for="set-lib-dir"><span data-i18n="settings.libDir">Server Library Folder</span></label>
+          <div class="input-with-btn">
+            <input id="set-lib-dir" class="mono" type="text" placeholder="/path/to/books" required>
+            <button id="btn-browse-lib-dir" type="button" class="sm"><span class="ico" data-icon="folder"></span><span data-i18n="settings.browseDir">Browse...</span></button>
+          </div>
+          <span class="muted" style="font-weight:400;font-size:.78rem" data-i18n="settings.libDirHint">Root folder on the server containing the books and comics synced to devices.</span>
+        </div>
         <label class="field" style="margin-top:12px">
           <span data-i18n="settings.ignorePaths">Ignored folders / paths (one per line)</span>
           <textarea id="set-ignore-paths" class="mono" rows="3" placeholder="e.g. Archive&#10;Comics/Drafts&#10;*.tmp" data-i18n-placeholder="settings.ignorePlaceholder"></textarea>
@@ -292,9 +300,41 @@
   </div>
 </div>
 
+<!-- Server Directory Chooser Modal -->
+<div id="modal-fs-picker" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:700px">
+    <div class="modal-head">
+      <h2><span class="ico" data-icon="folder"></span><span data-i18n="fs.title">Choose Server Library Folder</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-fs-picker" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <div id="fs-shortcuts" class="fs-shortcuts"></div>
+      <div class="fs-path-row">
+        <button id="btn-fs-up" type="button" class="sm"><span class="ico" data-icon="arrow-up"></span><span data-i18n="fs.up">Up</span></button>
+        <input id="fs-path-input" class="mono" type="text" placeholder="/">
+        <button id="btn-fs-go" type="button" class="sm" data-i18n="fs.go">Go</button>
+      </div>
+      <div class="row between" style="margin-bottom:8px">
+        <label class="row" style="cursor:pointer;font-size:.82rem">
+          <input id="fs-show-hidden" type="checkbox">
+          <span data-i18n="fs.showHidden">Show hidden folders</span>
+        </label>
+        <span id="fs-cur-label" class="muted mono" style="font-size:.78rem"></span>
+      </div>
+      <div id="fs-container-note" class="msg warn hidden fs-note" data-i18n="fs.containerHint">Running inside a container: only folders mounted into this container are visible here.</div>
+      <div id="fs-dir-list" class="fs-list"></div>
+      <div id="fs-msg" class="msg hidden"></div>
+      <div class="modal-foot">
+        <button type="button" data-close="modal-fs-picker"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+        <button id="btn-fs-select" type="button" class="primary"><span class="ico" data-icon="check"></span><span data-i18n="fs.select">Select This Folder</span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Pairing Modal -->
 <div id="modal-pairing" class="modal-backdrop hidden">
-  <div class="modal">
+  <div class="modal" style="max-width:780px">
     <div class="modal-head">
       <div class="row">
         <h2><span class="ico" data-icon="qr"></span><span data-i18n="pair.title">Pair KOReader (librarysync.koplugin)</span></h2>
@@ -327,7 +367,7 @@
 
 <!-- Sidecars Modal -->
 <div id="modal-sidecars" class="modal-backdrop hidden">
-  <div class="modal">
+  <div class="modal" style="max-width:780px">
     <div class="modal-head">
       <div class="row">
         <h2><span class="ico" data-icon="archive"></span><span data-i18n="sdr.title">.sdr Reading Notes Backups</span></h2>
@@ -343,7 +383,7 @@
 
 <!-- Upload Modal -->
 <div id="modal-upload" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:600px">
+  <div class="modal" style="max-width:680px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="upload"></span><span data-i18n="up.title">Upload Books or Comics</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-upload" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -396,7 +436,7 @@
 
 <!-- Quick Folder Sync Tree Modal -->
 <div id="modal-sync-tree" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:680px">
+  <div class="modal" style="max-width:760px">
     <div class="modal-head">
       <div class="row">
         <h2><span class="ico" data-icon="layers"></span><span data-i18n="tree.title">Manage Synced Folders</span></h2>
@@ -418,7 +458,7 @@
 
 <!-- Create Folder Modal -->
 <div id="modal-mkdir" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:440px">
+  <div class="modal" style="max-width:540px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="folder-plus"></span><span data-i18n="mkdir.title">Create New Folder</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-mkdir" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -441,7 +481,7 @@
 
 <!-- Move Item Modal -->
 <div id="modal-move" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:480px">
+  <div class="modal modal-move" style="max-width:620px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="move"></span><span data-i18n="move.title">Move Item</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-move" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -467,7 +507,7 @@
 
 <!-- Rename Item Modal -->
 <div id="modal-rename" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:440px">
+  <div class="modal" style="max-width:540px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="edit"></span><span data-i18n="rename.title">Rename Item</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-rename" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -490,7 +530,7 @@
 
 <!-- Confirm Action Modal -->
 <div id="modal-confirm" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:460px">
+  <div class="modal" style="max-width:540px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="alert"></span><span id="confirm-title" data-i18n="confirm.title">Confirm Action</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-confirm" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -507,7 +547,7 @@
 
 <!-- Custom Folder Cover Modal -->
 <div id="modal-cover" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:540px">
+  <div class="modal" style="max-width:640px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="image"></span><span data-i18n="cover.title">Folder Cover</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-cover" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -555,7 +595,7 @@
 
 <!-- Gokapi Share Modal -->
 <div id="modal-share" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:500px">
+  <div class="modal" style="max-width:620px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="share"></span><span data-i18n="share.title">Share via Gokapi</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-share" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -613,7 +653,7 @@
 
 <!-- Notebook Export Format Modal -->
 <div id="modal-notebook-export" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:480px">
+  <div class="modal" style="max-width:580px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="download"></span><span data-i18n="nb.exportTitle">Export Kindle Notebook</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-notebook-export" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
@@ -658,7 +698,7 @@
 
 <!-- Quota Exceeded Confirm Modal -->
 <div id="modal-quota" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:480px">
+  <div class="modal" style="max-width:560px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="alert"></span><span data-i18n="quota.title">Capacity Reserve Exceeded</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-quota" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>

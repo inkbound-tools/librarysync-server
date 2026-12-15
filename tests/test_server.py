@@ -1669,6 +1669,55 @@ class LibrarySyncServerTest(unittest.TestCase):
         self.assertEqual(st_set, 200)
         self.assertEqual(json.loads(set_raw)["notebook_export_format"], "xopp")
 
+    def test_fs_browse_and_change_library_dir(self):
+        import urllib.parse
+
+        alt_books = Path(self.tmp.name) / "alt_books"
+        alt_books.mkdir()
+        (alt_books / "FreshBook.epub").write_bytes(b"fresh-epub-data")
+        (Path(self.tmp.name) / ".hidden_dir").mkdir()
+
+        st_unauth, _, _ = self._req("GET", "/api/ui/fs/browse")
+        self.assertEqual(st_unauth, 401)
+
+        q = urllib.parse.quote(self.tmp.name)
+        st_fs, _, fs_raw = self._req("GET", f"/api/ui/fs/browse?path={q}", token=self.token)
+        self.assertEqual(st_fs, 200)
+        fs_data = json.loads(fs_raw)
+        self.assertTrue(fs_data["ok"])
+        names = {d["name"] for d in fs_data["dirs"]}
+        self.assertIn("alt_books", names)
+        self.assertNotIn(".hidden_dir", names)
+
+        st_hid, _, hid_raw = self._req("GET", f"/api/ui/fs/browse?path={q}&hidden=1", token=self.token)
+        self.assertEqual(st_hid, 200)
+        self.assertIn(".hidden_dir", {d["name"] for d in json.loads(hid_raw)["dirs"]})
+
+        st_bad, _, _ = self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"library_dir": str(Path(self.tmp.name) / "nonexistent")}).encode("utf-8"),
+        )
+        self.assertEqual(st_bad, 400)
+
+        st_ok, _, ok_raw = self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"library_dir": str(alt_books)}).encode("utf-8"),
+        )
+        self.assertEqual(st_ok, 200)
+        ov = json.loads(ok_raw)
+        self.assertTrue(ov.get("library_dir_changed"))
+        self.assertEqual(ov["library_dir"], str(alt_books.resolve()))
+
+        st_br, _, br_raw = self._req("GET", "/api/ui/browse?path=", token=self.token)
+        self.assertEqual(st_br, 200)
+        self.assertEqual([i["name"] for i in json.loads(br_raw)["items"]], ["FreshBook.epub"])
+
 
 if __name__ == "__main__":
     unittest.main()
