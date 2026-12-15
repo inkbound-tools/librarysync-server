@@ -1,6 +1,6 @@
 {
   "branches": ["main", { "name": "dev", "prerelease": "dev" }],
-  "repositoryUrl": "https://github.com/pierspad/librarysync-server.git",
+  "repositoryUrl": "https://github.com/inkbound-tools/librarysync-server.git",
   "tagFormat": "v${version}",
   "plugins": [
     ["@semantic-release/commit-analyzer", { "preset": "conventionalcommits" }],

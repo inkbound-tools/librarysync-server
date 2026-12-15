@@ -1,13 +1,13 @@
 # LibrarySync Server
 
-[![Release](https://img.shields.io/github/v/release/pierspad/librarysync-server)](https://github.com/pierspad/librarysync-server/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/pierspad/librarysync-server/ci.yaml?label=CI)](https://github.com/pierspad/librarysync-server/actions/workflows/ci.yaml)
-[![KOReader](https://img.shields.io/badge/KOReader-Compatible-2ea44f)](https://github.com/pierspad/librarysync.koplugin)
+[![Release](https://img.shields.io/github/v/release/inkbound-tools/librarysync-server)](https://github.com/inkbound-tools/librarysync-server/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/inkbound-tools/librarysync-server/ci.yaml?label=CI)](https://github.com/inkbound-tools/librarysync-server/actions/workflows/ci.yaml)
+[![KOReader](https://img.shields.io/badge/KOReader-Compatible-2ea44f)](https://github.com/inkbound-tools/librarysync.koplugin)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=github&style=flat)](https://github.com/sponsors/pierspad) [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-Donate-yellow?logo=buymeacoffee)](https://buymeacoffee.com/pierspad) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-ff5e5b?logo=ko-fi)](https://ko-fi.com/pierspad)
 
-Self-hosted e-book & manga Web Library with an inline PDF/CBZ/EPUB reader and fast multi-device sync server for [librarysync.koplugin](https://github.com/pierspad/librarysync.koplugin) on KOReader.
+Self-hosted e-book & manga Web Library with an inline PDF/CBZ/EPUB reader and fast multi-device sync server for [librarysync.koplugin](https://github.com/inkbound-tools/librarysync.koplugin) on KOReader.
 Browse your library from any browser, choose what each e-reader keeps via drag-and-drop, and sync over LAN or Tailscale with parallel downloads and `.sdr` reading-note backups.
 
 ![LibrarySync Web UI](docs/screenshot.png)
@@ -39,7 +39,7 @@ Browse your library from any browser, choose what each e-reader keeps via drag-a
 Paste this prompt into any AI coding assistant to deploy and pair `librarysync-server` on your machine:
 
 ```text
-Deploy librarysync-server (https://github.com/pierspad/librarysync-server) using Docker Compose (ghcr.io/pierspad/librarysync-server:latest) or Python (`python3 -m librarysync_server serve`), mount my books folder at `/path/to/books`, start the server on port 8093, and print the Web UI URL, Access Token, and KOReader `lsync://` pairing code / `client.json`.
+Deploy librarysync-server (https://github.com/inkbound-tools/librarysync-server) using Docker Compose (ghcr.io/pierspad/librarysync-server:latest) or Python (`python3 -m librarysync_server serve`), mount my books folder at `/path/to/books`, start the server on port 8093, and print the Web UI URL, Access Token, and KOReader `lsync://` pairing code / `client.json`.
 ```
 
 ## Advanced Documentation
