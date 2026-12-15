@@ -175,30 +175,47 @@
 
 <!-- Add Device Modal -->
 <div id="modal-add-device" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:560px">
+  <div class="modal modal-device">
     <div class="modal-head">
-      <h2><span class="ico" data-icon="plus"></span><span data-i18n="dev.addTitle">Add Family E-Reader</span></h2>
+      <h2><span class="ico" data-icon="tablet"></span><span data-i18n="dev.addTitle">Add Family E-Reader</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-add-device" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
       <form id="add-device-form">
         <div class="form-grid">
-          <label class="field"><span data-i18n="dev.name">Device Name</span>
+          <label class="field" style="grid-column:1/-1">
+            <span class="field-lbl"><span class="ico muted" data-icon="tag"></span><span data-i18n="dev.name">Device Name</span></span>
             <input id="add-dev-name" type="text" maxlength="80" data-i18n-placeholder="dev.namePlaceholder" placeholder="e.g. Marco's Kobo" required>
           </label>
-          <label class="field"><span data-i18n="dev.preset">Device Preset</span>
+          <label class="field">
+            <span class="field-lbl"><span class="ico muted" data-icon="layers"></span><span data-i18n="dev.brand">Device Family</span></span>
+            <select id="add-dev-brand">
+              <option value="all" data-i18n="dev.brandAll">All Brands</option>
+              <option value="kindle">Kindle</option>
+              <option value="kobo">Kobo</option>
+              <option value="boox">Boox</option>
+              <option value="pocketbook">PocketBook</option>
+              <option value="custom" data-i18n="dev.brandCustom">Other / Custom</option>
+            </select>
+          </label>
+          <label class="field">
+            <span class="field-lbl"><span class="ico muted" data-icon="tablet"></span><span data-i18n="dev.preset">Device Preset</span></span>
             <select id="add-dev-preset"></select>
           </label>
-          <label class="field"><span data-i18n="settings.maxGb">Total Storage (GiB)</span>
+          <label class="field">
+            <span class="field-lbl"><span class="ico muted" data-icon="hard-drive"></span><span data-i18n="settings.maxGb">Total Storage (GiB)</span></span>
             <input id="add-dev-max-gb" type="number" min="1" max="2048" step="1" required>
           </label>
-          <label class="field"><span data-i18n="settings.resGb">System Reserve (GiB)</span>
+          <label class="field">
+            <span class="field-lbl"><span class="ico muted" data-icon="shield"></span><span data-i18n="settings.resGb">System Reserve (GiB)</span></span>
             <input id="add-dev-res-gb" type="number" min="0" max="512" step="1" required>
           </label>
-          <label class="field"><span data-i18n="settings.parallel">Parallel Streams (1–8)</span>
+          <label class="field">
+            <span class="field-lbl"><span class="ico muted" data-icon="zap"></span><span data-i18n="settings.parallel">Parallel Streams (1–8)</span></span>
             <input id="add-dev-parallel" type="number" min="1" max="8" step="1" required>
           </label>
-          <label class="field"><span data-i18n="dev.copyFrom">Copy initial selection from</span>
+          <label class="field">
+            <span class="field-lbl"><span class="ico muted" data-icon="copy"></span><span data-i18n="dev.copyFrom">Copy initial selection from</span></span>
             <select id="add-dev-copy"></select>
           </label>
         </div>
@@ -527,7 +544,7 @@
     <div class="modal-head">
       <h2 id="preview-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n="reader.preview">Preview</h2>
       <div class="row" style="flex-shrink:0">
-        <button id="btn-preview-fs" type="button" class="sm" data-i18n="common.fullscreen">Fullscreen</button>
+        <button id="btn-preview-fs" type="button" class="sm"><span class="ico" data-icon="maximize"></span><span data-i18n="common.fullscreen">Fullscreen</span></button>
         <button id="btn-preview-dl" type="button" class="sm"><span class="ico" data-icon="download"></span><span data-i18n="common.download">Download</span></button>
         <button type="button" class="sm icon-btn" data-close="modal-preview" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
       </div>

@@ -48,6 +48,12 @@
     "chev-up": '<polyline points="18 15 12 9 6 15"/>',
     "chev-right": '<polyline points="9 18 15 12 9 6"/>',
     layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+    tablet: '<rect x="4" y="2" width="16" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+    tag: '<path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/>',
+    "hard-drive": '<line x1="22" y1="12" x2="2" y2="12"/><path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" y1="16" x2="6.01" y2="16"/><line x1="10" y1="16" x2="10.01" y2="16"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    maximize: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
   };
 
   const enhancedSelects = new Map();
@@ -1803,23 +1809,69 @@
   });
 
   // Add Device Modal
-  function openAddDeviceModal() {
+  function presetBrandOf(key, p) {
+    if (p && p.brand) return p.brand;
+    const k = String(key || "").toLowerCase();
+    if (k.startsWith("kindle-")) return "kindle";
+    if (k.startsWith("kobo-")) return "kobo";
+    if (k.startsWith("boox-")) return "boox";
+    if (k.startsWith("pocketbook-")) return "pocketbook";
+    return "custom";
+  }
+
+  function applyAddDevicePreset(val) {
+    const ov = state.overview;
+    const p = ov && ov.presets && ov.presets[val];
+    if (p) {
+      $("add-dev-max-gb").value = Math.round(p.max_bytes / GiB);
+      $("add-dev-res-gb").value = Math.round(p.reserve_bytes / GiB);
+      const nmInp = $("add-dev-name");
+      const curNm = nmInp.value.trim();
+      const presetNames = Object.values(ov.presets || {}).map((pr) => pr.device_name);
+      if (val !== "custom" && (!curNm || presetNames.includes(curNm))) {
+        nmInp.value = p.device_name || "";
+      }
+    }
+  }
+
+  function populateAddDevicePresets(brandFilter) {
     const ov = state.overview || {};
-    $("add-dev-msg").classList.add("hidden");
-    $("add-dev-name").value = "";
     const presetSel = $("add-dev-preset");
+    const prev = presetSel.value;
     presetSel.textContent = "";
-    for (const [k, p] of Object.entries(ov.presets || {})) {
+    const entries = Object.entries(ov.presets || {}).filter(([k, p]) => {
+      if (!brandFilter || brandFilter === "all") return true;
+      return presetBrandOf(k, p) === brandFilter;
+    });
+    for (const [k, p] of entries) {
       const opt = document.createElement("option");
       opt.value = k;
       opt.textContent = p.label;
       presetSel.appendChild(opt);
     }
-    presetSel.value = "custom";
+    if (entries.some(([k]) => k === prev)) {
+      presetSel.value = prev;
+    } else if (entries.length) {
+      presetSel.value = entries.some(([k]) => k === "custom" && brandFilter === "all") ? "custom" : entries[0][0];
+    }
     syncCustomSelect(presetSel);
+    if (presetSel.value) {
+      applyAddDevicePreset(presetSel.value);
+    }
+  }
+
+  function openAddDeviceModal() {
+    $("add-dev-msg").classList.add("hidden");
+    $("add-dev-name").value = "";
+    const brandSel = $("add-dev-brand");
+    if (brandSel) {
+      brandSel.value = "all";
+      syncCustomSelect(brandSel);
+    }
+    populateAddDevicePresets("all");
     $("add-dev-max-gb").value = "32";
     $("add-dev-res-gb").value = "3";
-    $("add-dev-parallel").value = "4";
+    $("add-dev-parallel").value = "2";
 
     const copySel = $("add-dev-copy");
     copySel.textContent = "";
@@ -1838,20 +1890,14 @@
     setTimeout(() => $("add-dev-name").focus(), 30);
   }
 
+  if ($("add-dev-brand")) {
+    $("add-dev-brand").addEventListener("change", () => {
+      populateAddDevicePresets($("add-dev-brand").value);
+    });
+  }
+
   $("add-dev-preset").addEventListener("change", () => {
-    const ov = state.overview;
-    const val = $("add-dev-preset").value;
-    const p = ov && ov.presets && ov.presets[val];
-    if (p && val !== "custom") {
-      $("add-dev-max-gb").value = Math.round(p.max_bytes / GiB);
-      $("add-dev-res-gb").value = Math.round(p.reserve_bytes / GiB);
-      const nmInp = $("add-dev-name");
-      const curNm = nmInp.value.trim();
-      const presetNames = Object.values(ov.presets || {}).map((pr) => pr.device_name);
-      if (!curNm || presetNames.includes(curNm)) {
-        nmInp.value = p.device_name || "";
-      }
-    }
+    applyAddDevicePreset($("add-dev-preset").value);
   });
 
   $("add-device-form").addEventListener("submit", async (e) => {

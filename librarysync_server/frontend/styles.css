@@ -244,8 +244,13 @@ tr:hover td{background:var(--card-hover)}
 .cover-preview-box{width:140px;aspect-ratio:7/10;border-radius:10px;border:1px solid var(--line);background:#0d131f;overflow:hidden;display:flex;align-items:center;justify-content:center}
 .cover-preview-box img{width:100%;height:100%;object-fit:contain;display:block}
 @media (max-width:520px){.cover-editor-grid{grid-template-columns:1fr}.cover-preview-box{margin:0 auto}}
-.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
-label.field{display:flex;flex-direction:column;gap:5px;font-size:.85rem;font-weight:600}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+label.field{display:flex;flex-direction:column;gap:6px;font-size:.85rem;font-weight:600}
+.field-lbl{display:inline-flex;align-items:center;gap:6px}
+.modal.modal-device{max-width:720px}
+.modal.modal-device .modal-body{padding:20px 22px;overflow:visible;min-height:430px;justify-content:space-between}
+.modal.modal-device .csel-menu{max-height:330px}
+@media (max-height:680px){.modal.modal-device .modal-body{overflow:auto;min-height:0}}
 .codebox{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin:8px 0}
 .msg{margin-top:8px;font-size:.85rem;padding:8px 11px;border-radius:9px;border:1px solid transparent}
 .msg.err{background:var(--err-soft);color:var(--err);border-color:rgba(239,68,68,.3)}
