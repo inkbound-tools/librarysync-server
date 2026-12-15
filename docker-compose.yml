@@ -1,6 +1,6 @@
 services:
   librarysync:
-    image: ghcr.io/pierspad/librarysync-server:latest
+    image: ghcr.io/inkbound-tools/librarysync-server:latest
     # build: .
     container_name: librarysync-server
     restart: unless-stopped

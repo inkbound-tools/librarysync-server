@@ -64,6 +64,10 @@ If you point `librarysync-server` directly at an existing `~/Books` directory, y
   - `.cover.*` takes highest priority over `cover.jpg` and child-book cover inheritance, immediately invalidates cached thumbnails/`ETag`, and is automatically excluded from `/v1/manifest` and `/api/ui/browse` because it starts with `.`.
 - **Recursive Library Search (`GET /api/ui/search?q=<query>&path=<scope>&device=<id>`):**
   - Performs an in-memory multi-token search across folder and file relative paths under `scope` (or the entire library when omitted), strictly respecting `ignore_paths` / `.librarysyncignore` and capping results at 200 items (`truncated: true` if exceeded).
+- **Quick Sync Tree (`GET /api/ui/tree`):** Returns the top-level & second-level folder hierarchy with quota state so users can toggle synced folders at a glance from **Manage Sync**.
+- **Kindle Notebook Viewer & Exporter (`GET /api/ui/notebook/export?path=<rel>&format=pdf|xopp|png_zip`):**
+  - Decodes KOReader `notebook.koplugin` `.scribe` (Bitser v1) and `.xopp` notebooks natively in pure Python without external PDF libraries.
+  - Serves inline multi-page vector PDF previews in the built-in reader and downloads in **PDF**, **Xournal++ (`.xopp`)**, or **PNG pages (`.zip`)**, controlled by the `notebook_export_format` setting (`ask`, `pdf`, `xopp`, `png_zip`).
 
 ## HTTP/1.1 Sync Protocol
 

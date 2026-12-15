@@ -49,6 +49,16 @@ from .epub import (
     parse_epub_book,
     sanitize_epub_html,
 )
+from .gokapi import resolve_gokapi_settings, share_paths_via_gokapi
+from .notebooks import (
+    NOTEBOOK_EXTS,
+    NOTEBOOK_EXPORT_FORMATS,
+    export_notebook_pdf,
+    export_notebook_png_zip,
+    export_notebook_xopp,
+    get_notebook_page_count,
+    normalize_notebook_export_format,
+)
 
 GiB = 1024 ** 3
 FORMATS = BOOK_EXTS
@@ -58,7 +68,7 @@ MAX_UPLOAD_BYTES = 2 * GiB
 MAX_COVER_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_EPUB_CHAPTER_BYTES = 8 * 1024 * 1024
 SEARCH_MAX_RESULTS = 200
-_PREVIEWABLE_EXTS = {".pdf", ".cbz", ".cbr", ".epub", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
+_PREVIEWABLE_EXTS = {".pdf", ".cbz", ".cbr", ".epub", ".txt", ".png", ".jpg", ".jpeg", ".webp"} | NOTEBOOK_EXTS
 DEFAULT_PORT = 8093
 DEFAULT_DEVICE_ID = "default"
 _DEVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
@@ -75,11 +85,23 @@ DEVICE_PRESETS: dict[str, dict[str, object]] = {
     "kindle-scribe-64": {
         "label": "Kindle Scribe (64 GB)",
         "device_name": "Kindle Scribe",
-        "max_bytes": 58 * GiB,
+        "max_bytes": 54 * GiB,
         "reserve_bytes": 4 * GiB,
     },
+    "kindle-scribe-32": {
+        "label": "Kindle Scribe (32 GB)",
+        "device_name": "Kindle Scribe",
+        "max_bytes": 27 * GiB,
+        "reserve_bytes": 3 * GiB,
+    },
+    "kindle-scribe-16": {
+        "label": "Kindle Scribe (16 GB)",
+        "device_name": "Kindle Scribe",
+        "max_bytes": 13 * GiB,
+        "reserve_bytes": 2 * GiB,
+    },
     "kindle-pw-32": {
-        "label": "Kindle Paperwhite (32 GB)",
+        "label": "Kindle Paperwhite Signature (32 GB)",
         "device_name": "Kindle Paperwhite",
         "max_bytes": 28 * GiB,
         "reserve_bytes": 3 * GiB,
@@ -90,20 +112,68 @@ DEVICE_PRESETS: dict[str, dict[str, object]] = {
         "max_bytes": 13 * GiB,
         "reserve_bytes": 2 * GiB,
     },
+    "kindle-colorsoft-32": {
+        "label": "Kindle Colorsoft (32 GB)",
+        "device_name": "Kindle Colorsoft",
+        "max_bytes": 27 * GiB,
+        "reserve_bytes": 3 * GiB,
+    },
+    "kindle-basic-16": {
+        "label": "Kindle Basic (16 GB)",
+        "device_name": "Kindle",
+        "max_bytes": 13 * GiB,
+        "reserve_bytes": 2 * GiB,
+    },
+    "kindle-oasis-32": {
+        "label": "Kindle Oasis (32 GB)",
+        "device_name": "Kindle Oasis",
+        "max_bytes": 27 * GiB,
+        "reserve_bytes": 3 * GiB,
+    },
     "kobo-libra-32": {
-        "label": "Kobo Libra Colour (32 GB)",
+        "label": "Kobo Libra Colour / 2 (32 GB)",
         "device_name": "Kobo Libra Colour",
         "max_bytes": 29 * GiB,
         "reserve_bytes": 3 * GiB,
     },
+    "kobo-clara-16": {
+        "label": "Kobo Clara BW / Colour (16 GB)",
+        "device_name": "Kobo Clara",
+        "max_bytes": 14 * GiB,
+        "reserve_bytes": 2 * GiB,
+    },
+    "kobo-elipsa-32": {
+        "label": "Kobo Elipsa 2E / Sage (32 GB)",
+        "device_name": "Kobo Elipsa",
+        "max_bytes": 29 * GiB,
+        "reserve_bytes": 3 * GiB,
+    },
     "boox-64": {
-        "label": "Boox (64 GB)",
+        "label": "Boox Note / Go / Page (64 GB)",
         "device_name": "Boox E-Reader",
-        "max_bytes": 56 * GiB,
+        "max_bytes": 54 * GiB,
         "reserve_bytes": 4 * GiB,
     },
+    "boox-32": {
+        "label": "Boox Palma / Poke (32 GB)",
+        "device_name": "Boox Palma",
+        "max_bytes": 26 * GiB,
+        "reserve_bytes": 3 * GiB,
+    },
+    "pocketbook-32": {
+        "label": "PocketBook Era / InkPad (32 GB)",
+        "device_name": "PocketBook Era",
+        "max_bytes": 29 * GiB,
+        "reserve_bytes": 3 * GiB,
+    },
+    "pocketbook-16": {
+        "label": "PocketBook Verse (16 GB)",
+        "device_name": "PocketBook Verse",
+        "max_bytes": 14 * GiB,
+        "reserve_bytes": 2 * GiB,
+    },
     "custom": {
-        "label": "Custom",
+        "label": "Custom / Other E-Reader",
         "device_name": "E-Reader",
         "max_bytes": 40 * GiB,
         "reserve_bytes": 4 * GiB,
@@ -121,6 +191,8 @@ _CONTENT_TYPES = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
     ".svg": "image/svg+xml",
+    ".scribe": "application/octet-stream",
+    ".xopp": "application/x-xopp",
 }
 
 
@@ -141,6 +213,11 @@ class UnknownDeviceError(FileNotFoundError):
 
 class DeviceConflictError(ValueError):
     """Raised when a device operation conflicts with state constraints (e.g., last device)."""
+
+
+def _is_device_backup_rel(rel_path: str) -> bool:
+    norm = (rel_path or "").strip("/")
+    return norm == "Quaderni Kindle" or norm.startswith("Quaderni Kindle/")
 
 
 def _utc_now_iso() -> str:
@@ -320,7 +397,7 @@ def detect_tailscale_ip() -> str | None:
     return None
 
 
-def resolve_urls(config: dict, request_host: str | None = None) -> list[str]:
+def resolve_urls(config: dict, request_host: str | None = None, request_scheme: str | None = None) -> list[str]:
     port = int(config.get("port", DEFAULT_PORT))
     bind = normalize_bind(config.get("bind"))
     urls: list[str] = []
@@ -331,7 +408,8 @@ def resolve_urls(config: dict, request_host: str | None = None) -> list[str]:
             if clean_host.startswith("127.") or clean_host.startswith("localhost"):
                 pass
             else:
-                scheme = "https" if clean_host.endswith(".ts.net") and ":" not in clean_host else "http"
+                req_sch = (request_scheme or "").strip().lower()
+                scheme = "https" if (req_sch == "https" or (clean_host.endswith(".ts.net") and ":" not in clean_host)) else "http"
                 candidate = f"{scheme}://{clean_host}"
                 urls.append(candidate)
 
@@ -480,6 +558,7 @@ def normalize_server_config(raw: dict, config_path: Path) -> dict:
     cfg["parallel_downloads"] = max(1, min(8, int(cfg.get("parallel_downloads") or 4)))
     cfg["preset"] = str(cfg.get("preset") or "custom")
     cfg["ignore_paths"] = normalize_ignore_paths(cfg.get("ignore_paths"))
+    cfg["notebook_export_format"] = normalize_notebook_export_format(cfg.get("notebook_export_format"), allow_ask=True)
     legacy_symlink_mode = bool(cfg.get("selection_dir")) and "selected_paths" not in raw
     if "selected_paths" not in cfg and not legacy_symlink_mode:
         cfg["selected_paths"] = None
@@ -565,6 +644,17 @@ class Library:
     def __init__(self, config: dict, config_path: Path):
         self.config_path = config_path.resolve()
         self.config = normalize_server_config(config, self.config_path)
+        self._disk_path_values: dict[str, str] = {}
+        if self.config_path.is_file():
+            try:
+                raw_disk = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(raw_disk, dict):
+                    for k in ("library_dir", "sidecars_dir", "sidecar_backup_dir", "cache_dir"):
+                        v = raw_disk.get(k)
+                        if isinstance(v, str) and v.strip() and v != self.config.get(k):
+                            self._disk_path_values[k] = v
+            except (OSError, ValueError):
+                pass
         self._config_mtime_ns: int | None = self._read_config_mtime()
         self.canonical = Path(self.config["library_dir"]).resolve()
         self.selection = Path(self.config["selection_dir"]).resolve() if self.config.get("selection_dir") else self.canonical
@@ -742,6 +832,7 @@ class Library:
             "last_file", "active_file", "active_streams", "client_ip", "snapshot_id",
             "total_files", "total_bytes", "last_manifest_at", "last_activity_at",
             "client_report", "last_sidecar_at", "last_sidecar_files",
+            "last_completed_snapshot_id", "last_completed_at",
         )
         for k in mirror_keys:
             if k in def_st:
@@ -874,7 +965,11 @@ class Library:
         self._sync_default_mirrors()
         if "sidecar_backup_dir" in self.config:
             self.config["sidecar_backup_dir"] = self.config["sidecars_dir"]
-        atomic_json(self.config_path, self.config)
+        to_write = dict(self.config)
+        for k, v in getattr(self, "_disk_path_values", {}).items():
+            if k in to_write or k != "sidecar_backup_dir":
+                to_write[k] = v
+        atomic_json(self.config_path, to_write)
         self._config_mtime_ns = self._read_config_mtime()
 
     def _save_state(self) -> None:
@@ -947,10 +1042,10 @@ class Library:
                     if not allowed:
                         raise ValueError("Selection contains a symlink pointing outside the library")
                     if child.is_dir():
-                        if not json_mode or select_all or self._subtree_needed(rel, selected_list):
+                        if not json_mode or (select_all and not _is_device_backup_rel(rel)) or self._subtree_needed(rel, selected_list):
                             walk(child, rel + "/", parents | {real_dir})
                     elif child.is_file() and child.suffix.lower() in FORMATS:
-                        if json_mode and not select_all and not self._path_matches(rel, selected_list):
+                        if json_mode and not (select_all and not _is_device_backup_rel(rel)) and not self._path_matches(rel, selected_list):
                             continue
                         folded = rel.casefold()
                         if folded in names:
@@ -1166,7 +1261,7 @@ class Library:
                 b_count += sz
                 top_name = rel.split("/", 1)[0]
                 is_sel = (
-                    (select_all or self._path_matches(rel, selected_list))
+                    ((select_all and not _is_device_backup_rel(rel)) or self._path_matches(rel, selected_list))
                     if json_mode
                     else (top_name in legacy_selected)
                 )
@@ -1227,6 +1322,7 @@ class Library:
                     entries.append(self._build_file_entry(
                         child.name, rel, child.suffix.lower(), st,
                         json_mode, select_all, selected_list, legacy_selected,
+                        phys=phys,
                     ))
 
             breadcrumbs: list[dict[str, str]] = [{"name": self.config.get("library_name", "LibrarySync"), "path": ""}]
@@ -1264,7 +1360,7 @@ class Library:
         parent_dir: str | None = None,
     ) -> dict:
         if json_mode:
-            direct_sel = select_all or self._path_matches(rel, selected_list)
+            direct_sel = (select_all and not _is_device_backup_rel(rel)) or self._path_matches(rel, selected_list)
             has_child_sel = any(s.startswith(rel + "/") for s in selected_list)
         else:
             top = rel.split("/", 1)[0]
@@ -1290,6 +1386,8 @@ class Library:
             "selected": sync_state != "unselected",
             "has_cover": True,
             "has_custom_cover": has_custom_folder_cover(phys, library_root=self.canonical),
+            "cover_v": self.covers.cover_signature(phys, True),
+            "is_device_backup": _is_device_backup_rel(rel),
             "previewable": False,
         }
         if parent_dir is not None:
@@ -1308,14 +1406,16 @@ class Library:
         legacy_selected: set[str],
         *,
         parent_dir: str | None = None,
+        phys: Path | None = None,
     ) -> dict:
         sz = int(st.st_size)
         top = rel.split("/", 1)[0]
         is_sel = (
-            (select_all or self._path_matches(rel, selected_list))
+            ((select_all and not _is_device_backup_rel(rel)) or self._path_matches(rel, selected_list))
             if json_mode
             else (top in legacy_selected)
         )
+        cover_v = self.covers.cover_signature(phys, False) if phys is not None else f"{st.st_mtime_ns:x}"
         entry = {
             "name": name,
             "path": rel,
@@ -1330,7 +1430,10 @@ class Library:
             "selected": is_sel,
             "has_cover": True,
             "has_custom_cover": False,
-            "previewable": ext in _PREVIEWABLE_EXTS,
+            "cover_v": cover_v,
+            "is_device_backup": _is_device_backup_rel(rel),
+            "is_notebook": ext.lower() in NOTEBOOK_EXTS,
+            "previewable": ext.lower() in _PREVIEWABLE_EXTS,
         }
         if parent_dir is not None:
             entry["parent_dir"] = parent_dir
@@ -1439,6 +1542,7 @@ class Library:
                                 name, rel, ext, st,
                                 json_mode, select_all, selected_list, legacy_selected,
                                 parent_dir=parent_dir,
+                                phys=phys,
                             ))
                 return f_count, b_count, sf_count, sb_count
 
@@ -1540,7 +1644,10 @@ class Library:
                 else:
                     raise ValueError("selected_paths must be null or a list of relative paths")
             elif action == "all":
-                normalized = None
+                if (self.canonical / "Quaderni Kindle").exists():
+                    normalized = [p for p in self._list_dir_children("") if not _is_device_backup_rel(p)]
+                else:
+                    normalized = None
             elif action == "clear":
                 normalized = []
             elif action in ("toggle", "add", "remove"):
@@ -1694,8 +1801,16 @@ class Library:
                 ignore_changed = parsed_ignore != new_ignore_paths
                 new_ignore_paths = parsed_ignore
 
+            new_nb_fmt = normalize_notebook_export_format(self.config.get("notebook_export_format"), allow_ask=True)
+            if "notebook_export_format" in payload and payload["notebook_export_format"] is not None:
+                cand_fmt = str(payload["notebook_export_format"]).strip().casefold()
+                if cand_fmt not in NOTEBOOK_EXPORT_FORMATS:
+                    raise ValueError(f"notebook_export_format must be one of: {', '.join(NOTEBOOK_EXPORT_FORMATS)}")
+                new_nb_fmt = cand_fmt
+
             self.config["library_name"] = new_lib_name
             self.config["ignore_paths"] = new_ignore_paths
+            self.config["notebook_export_format"] = new_nb_fmt
             self.config["devices"][did] = new_dev
             if ignore_changed:
                 self._snapshots.clear()
@@ -1948,6 +2063,10 @@ class Library:
                 else:
                     st["served_bytes"] = int(st.get("served_bytes") or 0) + size
                 st["last_file"] = path
+                if total_files_hint := int(st.get("total_files") or 0):
+                    if len(served) >= total_files_hint:
+                        st["last_completed_snapshot_id"] = st.get("snapshot_id")
+                        st["last_completed_at"] = now
             if streams:
                 first = next(iter(streams.values()))
                 st["active_file"] = first.get("path")
@@ -1963,8 +2082,9 @@ class Library:
             st = self._device_tx(device_id)
             st["client_ip"] = client_ip
             st["last_activity_at"] = now
+            state_name = str(payload.get("state") or "unknown")[:40]
             st["client_report"] = {
-                "state": str(payload.get("state") or "unknown")[:40],
+                "state": state_name,
                 "completed_files": int(payload.get("completed_files") or 0),
                 "total_files": int(payload.get("total_files") or 0),
                 "completed_bytes": int(payload.get("completed_bytes") or 0),
@@ -1974,6 +2094,14 @@ class Library:
                 "message": str(payload.get("message") or "")[:240] or None,
                 "updated_at": now,
             }
+            if state_name == "complete":
+                st["last_completed_snapshot_id"] = st.get("snapshot_id")
+                st["last_completed_at"] = now
+                st["active_streams"] = {}
+                st["active_file"] = None
+            elif state_name in ("cancelled", "error"):
+                st["active_streams"] = {}
+                st["active_file"] = None
             self._save_state()
 
     def transfer_summary(
@@ -2050,18 +2178,47 @@ class Library:
                         eta_str = _fmt_duration(rem_bytes / speed_bps)
 
             client_report = st.get("client_report")
-            if isinstance(client_report, dict) and (now - float(client_report.get("updated_at") or 0)) < 120:
+            fresh_report = isinstance(client_report, dict) and (now - float(client_report.get("updated_at") or 0)) < 120
+            client_completed_snap = bool(
+                snapshot_id
+                and st.get("last_completed_snapshot_id") == snapshot_id
+                and float(st.get("last_completed_at") or 0) >= float(st.get("last_manifest_at") or 0)
+            )
+            if client_completed_snap and not active_files:
+                done_files = total_files
+                done_bytes = total_bytes
+                pct = 100.0 if total_files > 0 or total_bytes > 0 else 0.0
+                status = "completed"
+                label = "Sync completed"
+            elif fresh_report:
+                rep_state = str(client_report.get("state") or "")
+                if int(client_report.get("total_files") or 0) > 0 and rep_state in ("preflight", "backup-notes", "downloading"):
+                    rep_done = int(client_report.get("completed_files") or 0)
+                    rep_bytes = int(client_report.get("completed_bytes") or 0)
+                    if rep_done > done_files:
+                        done_files = min(total_files or rep_done, rep_done)
+                    if rep_bytes > done_bytes:
+                        done_bytes = min(total_bytes or rep_bytes, rep_bytes)
+                    if total_bytes > 0:
+                        pct = done_bytes / total_bytes * 100.0
                 if client_report.get("speed_bps"):
                     speed_bps = float(client_report["speed_bps"])
                     speed_str = _fmt_speed(speed_bps)
-                if client_report.get("state") in ("downloading", "preflight", "backup-notes") and status == "idle":
-                    status = str(client_report["state"])
-                    label = f"Client: {status}"
-            else:
+                    if rem_bytes > 0 and speed_bps > 512:
+                        eta_str = _fmt_duration(max(0, total_bytes - done_bytes) / speed_bps)
+                if not active_file and client_report.get("current_path"):
+                    active_file = client_report.get("current_path")
+                if rep_state in ("downloading", "preflight", "backup-notes") and status in ("idle", "paused", "in_progress"):
+                    status = rep_state
+                    label = f"Client: {rep_state}"
+                elif rep_state == "error" and not active_files:
+                    status = "error"
+                    label = client_report.get("message") or "Sync error"
+            if not fresh_report:
                 client_report = None
 
             out = {
-                "active": bool(active_files or (client_report and client_report.get("state") == "downloading")),
+                "active": bool(active_files or (client_report and client_report.get("state") in ("preflight", "backup-notes", "downloading"))),
                 "status": status,
                 "label": label,
                 "done_files": done_files,
@@ -2073,6 +2230,7 @@ class Library:
                 "speed_str": speed_str,
                 "eta_str": eta_str,
                 "last_activity_at": last_act or None,
+                "last_completed_at": st.get("last_completed_at") or None,
             }
             if not sanitize:
                 out["active_file"] = active_file
@@ -2104,6 +2262,7 @@ class Library:
             reserve_bytes = int(dev["reserve_bytes"])
             usable_bytes = _usable_bytes(max_bytes, reserve_bytes)
             sidecars = self.list_sidecars(device_id=did)
+            gokapi_info = resolve_gokapi_settings(self.config, self.config_path)
 
             return {
                 "ok": True,
@@ -2111,6 +2270,8 @@ class Library:
                 "device_id": did,
                 "is_default": did == self.default_device_id,
                 "has_device_token": bool(dev.get("token")),
+                "gokapi_enabled": bool(gokapi_info.get("enabled")),
+                "gokapi_url": str(gokapi_info.get("public_url") or ""),
                 "library_name": self.config.get("library_name", "LibrarySync"),
                 "device_name": str(dev["name"]),
                 "preset": str(dev["preset"]),
@@ -2124,6 +2285,7 @@ class Library:
                 "selected_all": select_all if json_mode else False,
                 "selected_paths": dev.get("selected_paths") if json_mode else sorted(legacy_selected),
                 "ignore_paths": list(self.config.get("ignore_paths") or []),
+                "notebook_export_format": normalize_notebook_export_format(self.config.get("notebook_export_format"), allow_ask=True),
                 "total_library_files": total_files,
                 "total_library_bytes": total_bytes,
                 "selected_files": sel_files,
@@ -2155,11 +2317,16 @@ class Library:
                 "transfer": self.transfer_summary(snap, device_id=self.default_device_id, sanitize=True),
             }
 
-    def pairing_info(self, request_host: str | None = None, device_id: str | None = None) -> dict:
+    def pairing_info(
+        self,
+        request_host: str | None = None,
+        device_id: str | None = None,
+        request_scheme: str | None = None,
+    ) -> dict:
         with self.lock:
             self._maybe_reload_config()
             did, dev = self._resolve_device(device_id)
-            urls = resolve_urls(self.config, request_host=request_host)
+            urls = resolve_urls(self.config, request_host=request_host, request_scheme=request_scheme)
             parallel = int(dev.get("parallel_downloads") or 4)
             dev_tok = dev.get("token")
             if isinstance(dev_tok, str) and dev_tok:
@@ -2399,11 +2566,244 @@ class Library:
             if any_updated:
                 self._save_config()
 
+            self._invalidate_cover_and_ancestors(norm_src)
+            self._invalidate_cover_and_ancestors(dst_rel)
             self._snapshots.clear()
             self._last_scans.clear()
             self.snapshot = None
             self.last_scan = 0.0
             return {"ok": True, "src": norm_src, "dst": dst_rel, "overview": self.overview(device_id=did)}
+
+    def rename_item(self, src_rel: str, new_name: str, *, device_id: str | None = None) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did = self._resolve_device_id(device_id)
+            if not self.canonical.is_dir():
+                raise ValueError("Library directory is unavailable")
+            ignore_rules = self._ignore_rules()
+            norm_src = normalize_rel_path(src_rel)
+            if _is_ignored_rel(norm_src, ignore_rules):
+                raise ValueError(f"Source path is ignored: {norm_src}")
+            src_path = resolve_under_root(self.canonical, norm_src)
+            src_phys = src_path.resolve(strict=True)
+            clean_new = _validate_single_name(new_name)
+            parent_rel = norm_src.rsplit("/", 1)[0] if "/" in norm_src else ""
+            dst_rel = f"{parent_rel}/{clean_new}" if parent_rel else clean_new
+            if _is_ignored_rel(dst_rel, ignore_rules):
+                raise ValueError(f"Destination path is ignored: {dst_rel}")
+            if dst_rel == norm_src:
+                raise ValueError("New name is identical to the current name")
+            dst_path = src_path.parent / clean_new
+            if dst_path.exists() or dst_path.is_symlink():
+                raise ValueError(f"Target already exists: {dst_rel}")
+
+            per_dev_state: dict[str, tuple[bool, bool, list[str], bool]] = {}
+            for dev_id in self.config["devices"]:
+                jmode, sel_all, cur_list = self._parse_selection(dev_id)
+                covered = (
+                    jmode
+                    and not sel_all
+                    and any(norm_src.startswith(sel + "/") for sel in cur_list)
+                )
+                per_dev_state[dev_id] = (jmode, sel_all, cur_list, covered)
+
+            try:
+                src_path.rename(dst_path)
+            except OSError:
+                shutil.move(str(src_path), str(dst_path))
+
+            dst_phys = dst_path.resolve(strict=True)
+            old_prefix = str(src_phys) + "/"
+            new_prefix = str(dst_phys) + "/"
+            new_hashes: dict[str, dict] = {}
+            for k, v in self.hashes.items():
+                if k == str(src_phys):
+                    new_hashes[str(dst_phys)] = v
+                elif k.startswith(old_prefix):
+                    new_hashes[new_prefix + k[len(old_prefix):]] = v
+                else:
+                    new_hashes[k] = v
+            self.hashes = new_hashes
+            atomic_json(self.index_path, self.hashes)
+
+            any_updated = False
+            for dev_id, (jmode, sel_all, cur_list, covered) in per_dev_state.items():
+                if jmode and not sel_all:
+                    rewritten: list[str] = []
+                    for entry in cur_list:
+                        if entry == norm_src:
+                            rewritten.append(dst_rel)
+                        elif entry.startswith(norm_src + "/"):
+                            rewritten.append(dst_rel + entry[len(norm_src):])
+                        else:
+                            rewritten.append(entry)
+                    updated: list[str] = []
+                    for entry in rewritten:
+                        updated = self._add_with_collapse(updated, entry)
+                    if covered:
+                        updated = self._add_with_collapse(updated, dst_rel)
+                    self.config["devices"][dev_id]["selected_paths"] = updated
+                    any_updated = True
+
+            if any_updated:
+                self._save_config()
+
+            self._invalidate_cover_and_ancestors(norm_src)
+            self._invalidate_cover_and_ancestors(dst_rel)
+            self._snapshots.clear()
+            self._last_scans.clear()
+            self.snapshot = None
+            self.last_scan = 0.0
+            return {"ok": True, "src": norm_src, "dst": dst_rel, "overview": self.overview(device_id=did)}
+
+    def delete_item(self, rel_path: str, *, device_id: str | None = None) -> dict:
+        with self.lock:
+            self._maybe_reload_config()
+            did = self._resolve_device_id(device_id)
+            if not self.canonical.is_dir():
+                raise ValueError("Library directory is unavailable")
+            norm_target = normalize_rel_path(rel_path)
+            if _is_ignored_rel(norm_target, self._ignore_rules()):
+                raise ValueError(f"Path is ignored: {norm_target}")
+            target = resolve_under_root(self.canonical, norm_target)
+            phys = target.resolve(strict=True)
+            if phys == self.canonical:
+                raise ValueError("Cannot delete library root")
+
+            # Expand selections while children still exist on disk before unlinking
+            any_updated = False
+            for dev_id, dev in self.config["devices"].items():
+                jmode, sel_all, cur_list = self._parse_selection(dev_id)
+                if not jmode:
+                    continue
+                if sel_all:
+                    working = self._list_dir_children("")
+                    dev["selected_paths"] = self._remove_with_expansion(working, norm_target)
+                    any_updated = True
+                else:
+                    updated = self._remove_with_expansion(list(cur_list), norm_target)
+                    if updated != cur_list:
+                        dev["selected_paths"] = updated
+                        any_updated = True
+
+            if phys.is_dir():
+                shutil.rmtree(phys)
+            else:
+                phys.unlink()
+
+            old_prefix = str(phys) + "/"
+            new_hashes = {
+                k: v for k, v in self.hashes.items()
+                if k != str(phys) and not k.startswith(old_prefix)
+            }
+            if len(new_hashes) != len(self.hashes):
+                self.hashes = new_hashes
+                atomic_json(self.index_path, self.hashes)
+
+            if any_updated:
+                self._save_config()
+
+            self._invalidate_cover_and_ancestors(norm_target)
+            self._snapshots.clear()
+            self._last_scans.clear()
+            self.snapshot = None
+            self.last_scan = 0.0
+            return {"ok": True, "deleted": norm_target, "overview": self.overview(device_id=did)}
+
+    def move_items(self, srcs: list[str], dst_dir_rel: str, *, device_id: str | None = None) -> dict:
+        if not isinstance(srcs, list) or not srcs:
+            raise ValueError("Missing source paths")
+        with self.lock:
+            self._maybe_reload_config()
+            did = self._resolve_device_id(device_id)
+            norm_dst_dir, _ = self._resolve_dir(dst_dir_rel)
+            unique_srcs = list(dict.fromkeys(normalize_rel_path(s) for s in srcs))
+            # Filter out children whose parent is also in unique_srcs
+            filtered: list[str] = []
+            for s in sorted(unique_srcs, key=lambda p: (p.count("/"), p)):
+                if not any(s.startswith(p + "/") for p in filtered):
+                    filtered.append(s)
+            moved: list[dict[str, str]] = []
+            for src in filtered:
+                res = self.move_item(src, norm_dst_dir, device_id=did)
+                moved.append({"src": res["src"], "dst": res["dst"]})
+            return {"ok": True, "moved": moved, "dst_dir": norm_dst_dir, "overview": self.overview(device_id=did)}
+
+    def delete_items(self, paths: list[str], *, device_id: str | None = None) -> dict:
+        if not isinstance(paths, list) or not paths:
+            raise ValueError("Missing paths to delete")
+        with self.lock:
+            self._maybe_reload_config()
+            did = self._resolve_device_id(device_id)
+            unique = list(dict.fromkeys(normalize_rel_path(p) for p in paths))
+            filtered: list[str] = []
+            for s in sorted(unique, key=lambda p: (p.count("/"), p)):
+                if not any(s.startswith(p + "/") for p in filtered):
+                    filtered.append(s)
+            deleted: list[str] = []
+            for rel in filtered:
+                self.delete_item(rel, device_id=did)
+                deleted.append(rel)
+            return {"ok": True, "deleted": deleted, "overview": self.overview(device_id=did)}
+
+    def share_items(
+        self,
+        paths: list[str],
+        *,
+        days: int = 14,
+        downloads: int = 0,
+        password: str = "",
+        name: str = "",
+    ) -> dict:
+        if not isinstance(paths, list) or not paths:
+            raise ValueError("Select at least one item to share")
+        with self.lock:
+            self._maybe_reload_config()
+            if not self.canonical.is_dir():
+                raise ValueError("Library directory is unavailable")
+            unique = list(dict.fromkeys(normalize_rel_path(p) for p in paths))
+            filtered: list[str] = []
+            for s in sorted(unique, key=lambda p: (p.count("/"), p)):
+                if not any(s.startswith(p + "/") for p in filtered):
+                    filtered.append(s)
+            resolved: list[tuple[str, Path]] = []
+            for rel in filtered:
+                norm, _, phys = self._resolve_library_target(rel, require_file=False)
+                resolved.append((norm, phys))
+            cfg_snapshot = dict(self.config)
+            cfg_path = self.config_path
+            canon = self.canonical
+        return share_paths_via_gokapi(
+            resolved,
+            canon,
+            cfg_snapshot,
+            cfg_path,
+            days=days,
+            downloads=downloads,
+            password=password,
+            archive_name=name,
+            is_ignored=self.is_ignored_rel,
+        )
+
+    def _ensure_upload_target_dir(self, rel_dir: str, clean_name: str) -> tuple[str, Path, str]:
+        norm_dir = "" if not (rel_dir or "").strip("/") else normalize_rel_path(rel_dir)
+        rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
+        if _is_ignored_rel(rel_dest, self._ignore_rules()):
+            raise ValueError(f"Upload target path is ignored: {rel_dest}")
+        if not self.canonical.is_dir():
+            raise ValueError("Library directory is unavailable")
+        cur_dir = self.canonical
+        if norm_dir:
+            for seg in norm_dir.split("/"):
+                _validate_single_name(seg)
+                cur_dir = cur_dir / seg
+                if cur_dir.is_symlink():
+                    raise ValueError("Upload target contains a symlink")
+                if cur_dir.exists() and not cur_dir.is_dir():
+                    raise ValueError("Upload target path conflicts with a file")
+            cur_dir.mkdir(parents=True, exist_ok=True)
+        _, target_dir = self._resolve_dir(norm_dir)
+        return norm_dir, target_dir, rel_dest
 
     def finalize_uploaded_temp(
         self,
@@ -2419,11 +2819,8 @@ class Library:
         with self.lock:
             self._maybe_reload_config()
             did = self._resolve_device_id(device_id)
-            norm_dir, target_dir = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(filename)
-            rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
-            if _is_ignored_rel(rel_dest, self._ignore_rules()):
-                raise ValueError(f"Upload target path is ignored: {rel_dest}")
+            norm_dir, target_dir, rel_dest = self._ensure_upload_target_dir(rel_dir, clean_name)
             dest = target_dir / clean_name
             if dest.is_symlink() or dest.is_dir():
                 raise ValueError("Invalid upload target")
@@ -2479,11 +2876,8 @@ class Library:
         with self.lock:
             self._maybe_reload_config()
             did = self._resolve_device_id(device_id)
-            norm_dir, target_dir = self._resolve_dir(rel_dir)
             clean_name = _validate_single_name(filename)
-            rel_dest = f"{norm_dir}/{clean_name}" if norm_dir else clean_name
-            if _is_ignored_rel(rel_dest, self._ignore_rules()):
-                raise ValueError(f"Upload target path is ignored: {rel_dest}")
+            norm_dir, target_dir, rel_dest = self._ensure_upload_target_dir(rel_dir, clean_name)
             dest_check = target_dir / clean_name
             if dest_check.is_symlink() or dest_check.is_dir():
                 raise ValueError("Invalid upload target")
@@ -2517,6 +2911,17 @@ class Library:
             norm_path, target, phys = self._resolve_library_target(rel_path, require_file=True)
         ext = phys.suffix.lower()
         name = target.name
+        if ext in NOTEBOOK_EXTS:
+            pages = get_notebook_page_count(phys)
+            return {
+                "ok": True,
+                "kind": "pdf",
+                "is_notebook": True,
+                "pages": pages,
+                "name": name,
+                "path": norm_path,
+                "stream_url": f"/api/ui/notebook/export?path={quote(norm_path)}&format=pdf&download=0",
+            }
         if ext in (".cbz", ".cbr"):
             pages = list_comic_pages(phys)
             return {"ok": True, "kind": "comic", "name": name, "path": norm_path, "pages": len(pages)}
@@ -2540,6 +2945,52 @@ class Library:
             meta = _extract_epub_preview(phys)
             return {"ok": True, "kind": "epub", "name": name, "path": norm_path, **meta}
         return {"ok": True, "kind": "download", "name": name, "path": norm_path}
+
+    def export_notebook(self, rel_path: str, fmt: str = "pdf") -> tuple[bytes, str, str, str]:
+        """Export a .scribe or .xopp notebook to pdf, xopp, or png_zip with disk caching."""
+        with self.lock:
+            self._maybe_reload_config()
+            norm_path, target, phys = self._resolve_library_target(rel_path, require_file=True)
+        ext = phys.suffix.lower()
+        if ext not in NOTEBOOK_EXTS:
+            raise ValueError(f"Not a supported notebook file: {norm_path}")
+        norm_fmt = normalize_notebook_export_format(fmt, allow_ask=False)
+        st = phys.stat()
+        key_src = f"nb_v1|{norm_path}|{st.st_mtime_ns}|{st.st_size}|{norm_fmt}".encode("utf-8")
+        digest = hashlib.sha256(key_src).hexdigest()
+        etag = f'"{digest[:20]}"'
+
+        cache_subdir = self.cache_dir / "notebooks"
+        cache_subdir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_subdir / f"{digest}.{norm_fmt}"
+
+        meta_map = {
+            "pdf": ("application/pdf", f"{target.stem}.pdf"),
+            "xopp": ("application/x-xopp", f"{target.stem}.xopp"),
+            "png_zip": ("application/zip", f"{target.stem}_pages.zip"),
+        }
+        ctype, filename = meta_map[norm_fmt]
+
+        if cache_file.is_file():
+            try:
+                return cache_file.read_bytes(), ctype, filename, etag
+            except OSError:
+                pass
+
+        if norm_fmt == "pdf":
+            data = export_notebook_pdf(phys)
+        elif norm_fmt == "xopp":
+            data = export_notebook_xopp(phys)
+        else:
+            data = export_notebook_png_zip(phys)
+
+        try:
+            tmp = cache_subdir / f".{digest}.{norm_fmt}.tmp"
+            tmp.write_bytes(data)
+            tmp.replace(cache_file)
+        except OSError:
+            pass
+        return data, ctype, filename, etag
 
     def preview_epub_chapter(self, rel_path: str, chapter_idx: int) -> dict:
         import zipfile
@@ -2570,6 +3021,79 @@ class Library:
             "title": entry["title"],
             "html": sanitized,
         }
+
+    def folder_tree(self, device_id: str | None = None, max_depth: int = 2) -> dict:
+        """Return a 2-level folder hierarchy with sync state & size metrics for quick sync toggles."""
+        with self.lock:
+            self._maybe_reload_config()
+            did, _ = self._resolve_device(device_id)
+            if not self.canonical.is_dir():
+                raise ValueError("Library directory is unavailable")
+            ignore_rules = self._ignore_rules()
+            json_mode, select_all, selected_list = self._parse_selection(did)
+            legacy_selected = set() if json_mode else self._legacy_symlink_selected()
+            root_real = self.canonical.resolve(strict=True)
+
+            def walk_folders(directory: Path, prefix: str, depth: int) -> list[dict]:
+                out: list[dict] = []
+                try:
+                    children = sorted(directory.iterdir(), key=lambda p: natural_sort_key(p.name))
+                except OSError:
+                    return out
+                for child in children:
+                    if child.name.startswith(".") or child.name.endswith(".sdr"):
+                        continue
+                    if any(ord(c) < 32 for c in child.name) or "\\" in child.name:
+                        continue
+                    if not child.is_dir():
+                        continue
+                    rel = prefix + child.name
+                    if _is_ignored_rel(rel, ignore_rules):
+                        continue
+                    try:
+                        phys = child.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if not phys.is_relative_to(self.canonical):
+                        continue
+                    fc, bc, sfc, sbc = self._dir_stats(
+                        child, rel + "/", frozenset({root_real}),
+                        json_mode, select_all, selected_list, legacy_selected, ignore_rules,
+                    )
+                    if json_mode:
+                        direct_sel = (select_all and not _is_device_backup_rel(rel)) or self._path_matches(rel, selected_list)
+                        has_child_sel = any(s.startswith(rel + "/") for s in selected_list)
+                    else:
+                        top = rel.split("/", 1)[0]
+                        direct_sel = top in legacy_selected
+                        has_child_sel = False
+                    if direct_sel or (fc > 0 and sfc == fc):
+                        sync_state = "selected"
+                    elif has_child_sel or sfc > 0:
+                        sync_state = "partial"
+                    else:
+                        sync_state = "unselected"
+                    node = {
+                        "name": child.name,
+                        "path": rel,
+                        "files": fc,
+                        "bytes": bc,
+                        "selected_files": sfc,
+                        "selected_bytes": sbc,
+                        "sync_state": sync_state,
+                        "is_device_backup": _is_device_backup_rel(rel),
+                        "children": walk_folders(child, rel + "/", depth + 1) if (depth < max_depth and not _is_device_backup_rel(rel)) else [],
+                    }
+                    out.append(node)
+                return out
+
+            nodes = walk_folders(self.canonical, "", 1)
+            return {
+                "ok": True,
+                "device_id": did,
+                "folders": nodes,
+                "overview": self.overview(device_id=did),
+            }
 
 
 def _detect_cover_ext(data: bytes) -> str | None:
@@ -2848,12 +3372,19 @@ _ThreadingHTTPServer = FastHTTPServer
 
 
 def make_handler(library: Library):
-    web_ui_bytes = load_frontend_bytes("index.html")
-    static_cache: dict[str, tuple[bytes, str, str]] = {}
+    static_cache: dict[str, tuple[bytes, str, str, str]] = {}
+    asset_versions: dict[str, str] = {}
     for fname, ctype in _STATIC_WHITELIST.items():
         raw_bytes = load_frontend_bytes(fname)
-        etag = f'"{hashlib.sha256(raw_bytes).hexdigest()[:16]}"'
-        static_cache[fname] = (raw_bytes, ctype, etag)
+        ver = hashlib.sha256(raw_bytes).hexdigest()[:10]
+        etag = f'"{ver}"'
+        static_cache[fname] = (raw_bytes, ctype, etag, ver)
+        asset_versions[fname] = ver
+
+    raw_html = load_frontend_bytes("index.html").decode("utf-8")
+    for fname, ver in asset_versions.items():
+        raw_html = raw_html.replace(f"/static/{fname}", f"/static/{fname}?v={ver}")
+    web_ui_bytes = raw_html.encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3093,15 +3624,18 @@ def make_handler(library: Library):
             if path in ("/", "/ui") and not route.query:
                 self.html_response(200, web_ui_bytes)
                 return
-            if path.startswith("/static/") and not route.query:
+            if path.startswith("/static/"):
                 fname = path[len("/static/"):]
                 asset = static_cache.get(fname)
                 if asset is None:
                     self.json_response(404, {"error": "Not found"})
                     return
-                raw_bytes, ctype, etag = asset
+                raw_bytes, ctype, etag, ver = asset
+                qs_static = parse_qs(route.query, keep_blank_values=True)
+                has_matching_v = (qs_static.get("v") or [""])[0] == ver
+                cc_hdr = "public, max-age=31536000, immutable" if has_matching_v else "public, max-age=0, must-revalidate"
                 if _etag_matches(self.headers.get("If-None-Match"), etag):
-                    self.send_not_modified(etag, extra_headers={"Cache-Control": "public, max-age=3600"})
+                    self.send_not_modified(etag, extra_headers={"Cache-Control": cc_hdr})
                     return
                 self.send_bytes(
                     200,
@@ -3109,7 +3643,7 @@ def make_handler(library: Library):
                     raw_bytes,
                     extra_headers={
                         "ETag": etag,
-                        "Cache-Control": "public, max-age=3600",
+                        "Cache-Control": cc_hdr,
                     },
                     compress=True,
                 )
@@ -3139,6 +3673,8 @@ def make_handler(library: Library):
                     elif path == "/api/ui/browse":
                         rel = (qs.get("path") or [""])[0]
                         self.json_response(200, library.browse(rel, device_id=dev_param), compress=True)
+                    elif path == "/api/ui/tree":
+                        self.json_response(200, library.folder_tree(device_id=dev_param), compress=True)
                     elif path == "/api/ui/search":
                         q = (qs.get("q") or [""])[0]
                         rel = (qs.get("path") or [""])[0]
@@ -3146,8 +3682,10 @@ def make_handler(library: Library):
                     elif path == "/api/ui/cover":
                         rel = (qs.get("path") or [""])[0]
                         body, mime, etag = library.get_cover(rel)
+                        has_v = bool((qs.get("v") or [""])[0])
+                        cov_cc = "private, max-age=31536000, immutable" if has_v else "private, no-cache, must-revalidate"
                         if _etag_matches(self.headers.get("If-None-Match"), etag):
-                            self.send_not_modified(etag, extra_headers={"Cache-Control": "private, max-age=86400"})
+                            self.send_not_modified(etag, extra_headers={"Cache-Control": cov_cc})
                             return
                         self.send_bytes(
                             200,
@@ -3155,7 +3693,7 @@ def make_handler(library: Library):
                             body,
                             extra_headers={
                                 "ETag": etag,
-                                "Cache-Control": "private, max-age=86400",
+                                "Cache-Control": cov_cc,
                             },
                         )
                     elif path == "/api/ui/file":
@@ -3171,6 +3709,26 @@ def make_handler(library: Library):
                             int(phys.stat().st_size),
                             content_type=ctype,
                             disposition=f"{disp_type}; filename*=UTF-8''{safe_name}",
+                        )
+                    elif path == "/api/ui/notebook/export":
+                        rel = (qs.get("path") or [""])[0]
+                        fmt = (qs.get("format") or ["pdf"])[0]
+                        download = (qs.get("download") or ["1"])[0] == "1"
+                        data, ctype, fname, etag = library.export_notebook(rel, fmt=fmt)
+                        if not download and _etag_matches(self.headers.get("If-None-Match"), etag):
+                            self.send_not_modified(etag, extra_headers={"Cache-Control": "private, max-age=300"})
+                            return
+                        disp_type = "attachment" if download else "inline"
+                        safe_name = quote(fname)
+                        self.send_bytes(
+                            200,
+                            ctype,
+                            data,
+                            extra_headers={
+                                "ETag": etag,
+                                "Cache-Control": "private, max-age=300",
+                                "Content-Disposition": f"{disp_type}; filename*=UTF-8''{safe_name}",
+                            },
                         )
                     elif path == "/api/ui/preview":
                         rel = (qs.get("path") or [""])[0]
@@ -3210,7 +3768,8 @@ def make_handler(library: Library):
                         )
                     elif path == "/api/ui/pairing":
                         req_host = self.headers.get("Host")
-                        self.json_response(200, library.pairing_info(request_host=req_host, device_id=dev_param))
+                        req_scheme = self.headers.get("X-Scheme") or self.headers.get("X-Forwarded-Proto")
+                        self.json_response(200, library.pairing_info(request_host=req_host, request_scheme=req_scheme, device_id=dev_param))
                     else:
                         self.json_response(404, {"error": "Not found"})
                     return
@@ -3382,6 +3941,59 @@ def make_handler(library: Library):
                             str(payload.get("src") or ""),
                             str(payload.get("dst_dir") or ""),
                             device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/rename":
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        res = library.rename_item(
+                            str(payload.get("src") or ""),
+                            str(payload.get("new_name") or ""),
+                            device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/delete":
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        res = library.delete_item(
+                            str(payload.get("path") or ""),
+                            device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/move-batch":
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        srcs = payload.get("srcs") or payload.get("paths") or []
+                        res = library.move_items(
+                            srcs,
+                            str(payload.get("dst_dir") or ""),
+                            device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/delete-batch":
+                        payload = self.read_json_body()
+                        dev_id = payload.get("device_id") or payload.get("device") or dev_query
+                        res = library.delete_items(
+                            payload.get("paths") or [],
+                            device_id=str(dev_id) if dev_id is not None else None,
+                        )
+                        self.json_response(200, res)
+
+                    elif path == "/api/ui/share":
+                        payload = self.read_json_body()
+                        paths = payload.get("paths")
+                        if paths is None and payload.get("path"):
+                            paths = [payload.get("path")]
+                        res = library.share_items(
+                            paths or [],
+                            days=int(payload.get("days") if payload.get("days") is not None else 14),
+                            downloads=int(payload.get("downloads") if payload.get("downloads") is not None else 0),
+                            password=str(payload.get("password") or ""),
+                            name=str(payload.get("name") or ""),
                         )
                         self.json_response(200, res)
 

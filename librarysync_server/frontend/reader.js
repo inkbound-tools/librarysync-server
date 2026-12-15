@@ -418,13 +418,16 @@
         const info = await deps.apiJson("/api/ui/preview?info=1&path=" + encodeURIComponent(item.path));
         body.textContent = "";
         if (info.kind === "pdf") {
-          const u = await deps.fetchBlobUrl("/api/ui/file?download=0&path=" + encodeURIComponent(item.path), readerState.previewUrls);
+          const streamUrl = info.stream_url || ("/api/ui/file?download=0&path=" + encodeURIComponent(item.path));
+          const u = await deps.fetchBlobUrl(streamUrl, readerState.previewUrls);
           readerState.pdfState = { url: u, path: item.path };
           const tb = document.createElement("div");
           tb.className = "reader-toolbar";
           const lbl = document.createElement("span");
           lbl.className = "muted";
-          lbl.textContent = t("reader.pdfDoc");
+          lbl.textContent = info.is_notebook
+            ? t("reader.notebookDoc", { pages: info.pages || 1 })
+            : t("reader.pdfDoc");
           const row = document.createElement("div");
           row.className = "row";
           const bNew = document.createElement("button");

@@ -71,7 +71,8 @@
             <h1 id="hdr-title">LibrarySync</h1>
           </div>
           <span id="hdr-device" class="pill accent">E-Reader</span>
-          <span id="hdr-version" class="pill">v1.1.0</span>
+          <span id="hdr-sync-pill" class="pill slate"><span class="sync-dot"></span><span id="hdr-sync-text" data-i18n="hdr.syncIdle">Ready</span></span>
+          <span id="hdr-version" class="pill">v1.4.0</span>
         </div>
         <div class="row">
           <button id="btn-pairing" type="button" class="sm"><span class="ico" data-icon="qr"></span><span data-i18n="hdr.pairing">KOReader Pairing</span></button>
@@ -122,35 +123,44 @@
           <span id="search-scope-tag" class="search-scope-tag" data-i18n="search.scopeRoot">All Library</span>
           <button id="btn-clear-search" type="button" class="xs search-clear hidden" data-i18n-title="common.clear" title="Clear"><span class="ico" data-icon="x"></span></button>
         </div>
-        <div class="row">
+        <div class="top-controls">
           <div class="seg" id="filter-scope">
             <button type="button" data-scope="all" class="active" data-i18n="scope.all">All</button>
             <button type="button" data-scope="selected" data-i18n="scope.selected">Synced</button>
             <button type="button" data-scope="unselected" data-i18n="scope.unselected">Archive</button>
             <button type="button" data-scope="folders" data-i18n="scope.folders">Folders</button>
           </div>
-          <select id="filter-format" aria-label="Filter by format">
-            <option value="" data-i18n="fmt.all">All formats</option>
-            <option value="epub">EPUB</option>
-            <option value="pdf">PDF</option>
-            <option value="comic" data-i18n="fmt.comic">CBZ / CBR</option>
-            <option value="image" data-i18n="fmt.image">Images</option>
-          </select>
           <div class="seg" id="view-toggle">
             <button type="button" data-view="grid" class="active"><span class="ico" data-icon="grid"></span><span data-i18n="view.grid">Grid</span></button>
             <button type="button" data-view="list"><span class="ico" data-icon="list"></span><span data-i18n="view.list">List</span></button>
           </div>
+          <select id="filter-format" class="sm" aria-label="Filter by format">
+            <option value="" data-i18n="fmt.all">All formats</option>
+            <option value="epub">EPUB</option>
+            <option value="pdf">PDF</option>
+            <option value="comic" data-i18n="fmt.comic">CBZ / CBR</option>
+            <option value="notebook" data-i18n="fmt.notebook">Notebooks (.scribe)</option>
+            <option value="image" data-i18n="fmt.image">Images</option>
+          </select>
+          <select id="sort-select" class="sm" aria-label="Sort items">
+            <option value="name" data-i18n="sort.name">Name (A–Z)</option>
+            <option value="size_desc" data-i18n="sort.sizeDesc">Size (Largest)</option>
+            <option value="files_desc" data-i18n="sort.filesDesc">Files (Most)</option>
+            <option value="mtime_desc" data-i18n="sort.mtimeDesc">Newest</option>
+          </select>
         </div>
       </div>
 
       <div class="nav-bar">
-        <div class="nav-left">
-          <button id="btn-up" type="button" class="sm btn-up hidden"><span class="ico" data-icon="arrow-left"></span><span data-i18n="nav.up">Up</span></button>
+        <div class="nav-left path-bar">
+          <button id="btn-up" type="button" class="xs btn-up" disabled data-i18n-title="nav.up" title="Up"><span class="ico" data-icon="arrow-up"></span></button>
+          <span class="ico muted path-bar-ico" data-icon="folder"></span>
           <div id="breadcrumbs" class="breadcrumbs"></div>
         </div>
         <div class="row">
           <button id="btn-open-upload" type="button" class="primary sm"><span class="ico" data-icon="upload"></span><span data-i18n="toolbar.upload">Upload</span></button>
           <button id="btn-open-mkdir" type="button" class="sm"><span class="ico" data-icon="folder-plus"></span><span data-i18n="toolbar.mkdir">Folder</span></button>
+          <button id="btn-sync-tree" type="button" class="sm"><span class="ico" data-icon="layers"></span><span data-i18n="toolbar.syncTree">Manage Sync</span></button>
           <button id="btn-select-all" type="button" class="sm"><span class="ico" data-icon="check-square"></span><span data-i18n="toolbar.selectAll">Select All</span></button>
           <button id="btn-clear-all" type="button" class="sm"><span class="ico" data-icon="square-x"></span><span data-i18n="toolbar.clearAll">Clear</span></button>
           <button id="btn-refresh" type="button" class="sm"><span class="ico" data-icon="refresh"></span><span data-i18n="toolbar.refresh">Refresh</span></button>
@@ -194,8 +204,8 @@
         </div>
         <div id="add-dev-msg" class="msg hidden"></div>
         <div class="modal-foot">
-          <button type="button" data-close="modal-add-device" data-i18n="common.cancel">Cancel</button>
-          <button type="submit" class="primary" data-i18n="dev.create">Create Device</button>
+          <button type="button" data-close="modal-add-device"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+          <button type="submit" class="primary"><span class="ico" data-icon="plus"></span><span data-i18n="dev.create">Create Device</span></button>
         </div>
       </form>
     </div>
@@ -230,6 +240,14 @@
           <label class="field"><span data-i18n="settings.parallel">Parallel Streams (1–8)</span>
             <input id="set-parallel" type="number" min="1" max="8" step="1" required>
           </label>
+          <label class="field"><span data-i18n="settings.notebookFormat">Notebook Export Format</span>
+            <select id="set-nb-fmt">
+              <option value="ask" data-i18n="nb.ask">Ask every time</option>
+              <option value="pdf" data-i18n="nb.pdf">PDF Document (.pdf)</option>
+              <option value="xopp" data-i18n="nb.xopp">Xournal++ (.xopp)</option>
+              <option value="png_zip" data-i18n="nb.pngZip">PNG Pages (.zip)</option>
+            </select>
+          </label>
         </div>
         <label class="field" style="margin-top:12px">
           <span data-i18n="settings.ignorePaths">Ignored folders / paths (one per line)</span>
@@ -243,13 +261,13 @@
         </div>
         <div class="modal-foot">
           <div class="row">
-            <button id="btn-rotate-token" type="button" class="danger sm" data-i18n="settings.rotateMaster">Rotate Master Token</button>
+            <button id="btn-rotate-token" type="button" class="danger sm"><span class="ico" data-icon="key"></span><span class="btn-lbl" data-i18n="settings.rotateMaster">Rotate Master Token</span></button>
             <span id="rotate-token-hint" class="muted">Invalidates old token immediately</span>
           </div>
           <div class="row">
-            <button id="btn-delete-device" type="button" class="danger sm hidden" data-i18n="dev.deleteBtn">Delete Device</button>
-            <button type="button" data-close="modal-settings" data-i18n="common.cancel">Cancel</button>
-            <button type="submit" class="primary" data-i18n="settings.save">Save Settings</button>
+            <button id="btn-delete-device" type="button" class="danger sm hidden"><span class="ico" data-icon="trash"></span><span data-i18n="dev.deleteBtn">Delete Device</span></button>
+            <button type="button" data-close="modal-settings"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+            <button type="submit" class="primary"><span class="ico" data-icon="check"></span><span data-i18n="settings.save">Save Settings</span></button>
           </div>
         </div>
       </form>
@@ -279,11 +297,11 @@
       <div class="muted"><span data-i18n="pair.urls">Server URLs:</span> <span id="pair-urls" class="mono"></span></div>
       <div class="codebox mono" id="pair-code">Loading...</div>
       <div class="modal-foot">
-        <button id="btn-pair-rotate" type="button" class="danger sm" data-i18n="pair.rotateSync">Rotate Sync Token</button>
+        <button id="btn-pair-rotate" type="button" class="danger sm"><span class="ico" data-icon="key"></span><span data-i18n="pair.rotateSync">Rotate Sync Token</span></button>
         <div class="row">
           <span id="pair-msg" class="muted"></span>
           <button id="btn-dl-client" type="button" class="sm"><span class="ico" data-icon="download"></span><span data-i18n="pair.dlClient">Download client.json</span></button>
-          <button id="btn-copy-pair" type="button" class="primary sm" data-i18n="pair.copy">Copy lsync:// code</button>
+          <button id="btn-copy-pair" type="button" class="primary sm"><span class="ico" data-icon="copy"></span><span data-i18n="pair.copy">Copy lsync:// code</span></button>
         </div>
       </div>
     </div>
@@ -308,19 +326,38 @@
 
 <!-- Upload Modal -->
 <div id="modal-upload" class="modal-backdrop hidden">
-  <div class="modal" style="max-width:560px">
+  <div class="modal" style="max-width:600px">
     <div class="modal-head">
       <h2><span class="ico" data-icon="upload"></span><span data-i18n="up.title">Upload Books or Comics</span></h2>
       <button type="button" class="sm icon-btn" data-close="modal-upload" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
     </div>
     <div class="modal-body">
-      <div class="muted" style="margin-bottom:10px"><span data-i18n="up.dest">Destination folder:</span> <span id="upload-target-dir" class="mono">/</span></div>
-      <div id="upload-drop" class="upload-drop">
-        <div style="font-weight:600;margin-bottom:4px" data-i18n="up.drop">Drop files here or click to choose</div>
-        <div class="muted" data-i18n="up.supports">Supports EPUB, PDF, CBZ, CBR, MOBI, AZW3, TXT, images</div>
-        <input id="upload-file-input" type="file" multiple class="hidden">
+      <div class="form-grid" style="margin-bottom:12px">
+        <label class="field"><span data-i18n="up.dest">Destination folder:</span>
+          <select id="upload-dst-select"></select>
+        </label>
+        <label class="field"><span data-i18n="up.subfolder">New subfolder (optional)</span>
+          <input id="upload-subfolder" type="text" maxlength="120" placeholder="e.g. Invincible / Vol 01" data-i18n-placeholder="up.subfolderPlaceholder">
+        </label>
       </div>
-      <label class="row" style="margin-top:12px;cursor:pointer;font-size:.88rem">
+      <div id="upload-drop" class="upload-drop">
+        <div style="font-weight:600;margin-bottom:4px" data-i18n="up.drop">Drop files or folders here</div>
+        <div class="muted" style="margin-bottom:10px" data-i18n="up.supports">Supports EPUB, PDF, CBZ, CBR, MOBI, AZW3, TXT, images</div>
+        <div class="row" style="justify-content:center;gap:8px">
+          <button id="btn-up-choose-files" type="button" class="sm"><span class="ico" data-icon="upload"></span><span data-i18n="up.chooseFiles">Choose Files</span></button>
+          <button id="btn-up-choose-folder" type="button" class="sm"><span class="ico" data-icon="folder"></span><span data-i18n="up.chooseFolder">Choose Folder</span></button>
+        </div>
+        <input id="upload-file-input" type="file" multiple class="hidden">
+        <input id="upload-folder-input" type="file" webkitdirectory directory multiple class="hidden">
+      </div>
+      <div id="upload-queue-wrap" class="hidden" style="margin-top:10px">
+        <div class="row between" style="margin-bottom:4px">
+          <span id="upload-queue-summary" class="pill accent"></span>
+          <button id="btn-up-clear-queue" type="button" class="xs"><span class="ico" data-icon="x"></span><span data-i18n="up.clearQueue">Clear queue</span></button>
+        </div>
+        <div id="upload-queue-list" class="codebox mono" style="max-height:110px;overflow:auto;font-size:.76rem"></div>
+      </div>
+      <label class="row" style="margin-top:10px;cursor:pointer;font-size:.88rem">
         <input id="upload-autosync" type="checkbox" checked>
         <span id="upload-autosync-label">Sync to E-Reader immediately</span>
       </label>
@@ -332,6 +369,32 @@
         <div class="bar"><div id="upload-progress-fill" class="fill" style="width:0%"></div></div>
       </div>
       <div id="upload-msg" class="msg hidden"></div>
+      <div class="modal-foot">
+        <button type="button" data-close="modal-upload"><span class="ico" data-icon="x"></span><span data-i18n="common.close">Close</span></button>
+        <button id="btn-upload-start" type="button" class="primary" disabled><span class="ico" data-icon="upload"></span><span data-i18n="up.start">Start Upload</span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Quick Folder Sync Tree Modal -->
+<div id="modal-sync-tree" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:680px">
+    <div class="modal-head">
+      <div class="row">
+        <h2><span class="ico" data-icon="layers"></span><span data-i18n="tree.title">Manage Synced Folders</span></h2>
+        <span id="sync-tree-device-pill" class="pill accent"></span>
+      </div>
+      <button type="button" class="sm icon-btn" data-close="modal-sync-tree" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <div class="muted" style="margin-bottom:8px" data-i18n="tree.hint">Quickly decide which categories and series stay synced on this e-reader or remain in server archive only.</div>
+      <div id="sync-tree-quota" class="tree-quota-bar"></div>
+      <div id="sync-tree-body" class="tree-list"></div>
+      <div class="modal-foot">
+        <span id="sync-tree-summary" class="muted mono"></span>
+        <button type="button" class="primary" data-close="modal-sync-tree"><span class="ico" data-icon="check"></span><span data-i18n="common.close">Close</span></button>
+      </div>
     </div>
   </div>
 </div>
@@ -351,8 +414,8 @@
         </label>
         <div id="mkdir-msg" class="msg hidden"></div>
         <div class="modal-foot">
-          <button type="button" data-close="modal-mkdir" data-i18n="common.cancel">Cancel</button>
-          <button type="submit" class="primary" data-i18n="mkdir.submit">Create Folder</button>
+          <button type="button" data-close="modal-mkdir"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+          <button type="submit" class="primary"><span class="ico" data-icon="folder-plus"></span><span data-i18n="mkdir.submit">Create Folder</span></button>
         </div>
       </form>
     </div>
@@ -377,10 +440,50 @@
         </label>
         <div id="move-msg" class="msg hidden"></div>
         <div class="modal-foot">
-          <button type="button" data-close="modal-move" data-i18n="common.cancel">Cancel</button>
-          <button type="submit" class="primary" data-i18n="move.submit">Move Here</button>
+          <button type="button" data-close="modal-move"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+          <button type="submit" class="primary"><span class="ico" data-icon="move"></span><span data-i18n="move.submit">Move Here</span></button>
         </div>
       </form>
+    </div>
+  </div>
+</div>
+
+<!-- Rename Item Modal -->
+<div id="modal-rename" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:440px">
+    <div class="modal-head">
+      <h2><span class="ico" data-icon="edit"></span><span data-i18n="rename.title">Rename Item</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-rename" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <form id="rename-form">
+        <div class="muted" style="margin-bottom:10px"><span data-i18n="rename.current">Current path:</span> <span id="rename-src-label" class="mono"></span></div>
+        <label class="field"><span data-i18n="rename.name">New Name</span>
+          <input id="rename-input" type="text" maxlength="200" required>
+        </label>
+        <div id="rename-msg" class="msg hidden"></div>
+        <div class="modal-foot">
+          <button type="button" data-close="modal-rename"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+          <button type="submit" class="primary"><span class="ico" data-icon="edit"></span><span data-i18n="rename.submit">Rename</span></button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm Action Modal -->
+<div id="modal-confirm" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:460px">
+    <div class="modal-head">
+      <h2><span class="ico" data-icon="alert"></span><span id="confirm-title" data-i18n="confirm.title">Confirm Action</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-confirm" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <p id="confirm-text" style="margin:0 0 8px"></p>
+      <div class="modal-foot">
+        <button type="button" data-close="modal-confirm"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+        <button id="btn-confirm-ok" type="button" class="primary"><span class="ico" data-icon="check"></span><span class="btn-lbl" data-i18n="confirm.proceed">Confirm</span></button>
+      </div>
     </div>
   </div>
 </div>
@@ -408,10 +511,10 @@
       </div>
       <div id="cover-msg" class="msg hidden"></div>
       <div class="modal-foot">
-        <button id="btn-cover-reset" type="button" class="danger sm" data-i18n="cover.reset">Reset to Auto Cover</button>
+        <button id="btn-cover-reset" type="button" class="danger sm"><span class="ico" data-icon="refresh"></span><span data-i18n="cover.reset">Reset to Auto Cover</span></button>
         <div class="row">
-          <button type="button" data-close="modal-cover" data-i18n="common.cancel">Cancel</button>
-          <button id="btn-cover-save" type="button" class="primary" data-i18n="cover.save">Save Cover</button>
+          <button type="button" data-close="modal-cover"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+          <button id="btn-cover-save" type="button" class="primary"><span class="ico" data-icon="check"></span><span data-i18n="cover.save">Save Cover</span></button>
         </div>
       </div>
     </div>
@@ -433,6 +536,109 @@
   </div>
 </div>
 
+<!-- Gokapi Share Modal -->
+<div id="modal-share" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:500px">
+    <div class="modal-head">
+      <h2><span class="ico" data-icon="share"></span><span data-i18n="share.title">Share via Gokapi</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-share" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <form id="share-form">
+        <div class="muted" style="margin-bottom:8px"><span data-i18n="share.items">Selected items:</span> <strong id="share-summary"></strong></div>
+        <div id="share-items-list" class="codebox mono" style="max-height:110px;overflow:auto;font-size:.77rem"></div>
+        <div class="form-grid" style="margin-top:10px">
+          <label id="share-name-field" class="field hidden" style="grid-column:1/-1"><span data-i18n="share.archiveName">Archive .zip name (optional)</span>
+            <input id="share-name" type="text" maxlength="120" placeholder="e.g. Manga_pack.zip">
+          </label>
+          <label class="field"><span data-i18n="share.days">Expiry (days, 0 = never)</span>
+            <input id="share-days" type="number" min="0" max="365" value="14" required>
+          </label>
+          <label class="field"><span data-i18n="share.downloads">Max downloads (0 = unlimited)</span>
+            <input id="share-downloads" type="number" min="0" max="10000" value="0" required>
+          </label>
+          <label class="field" style="grid-column:1/-1"><span data-i18n="share.password">Password (optional)</span>
+            <input id="share-password" type="password" autocomplete="new-password" placeholder="••••••••" data-i18n-placeholder="share.passwordPlaceholder">
+          </label>
+        </div>
+        <div id="share-msg" class="msg hidden"></div>
+        <div id="share-result-box" class="codebox hidden">
+          <div class="muted" style="margin-bottom:4px" data-i18n="share.linkReady">Public Gokapi Link:</div>
+          <div class="row between" style="gap:8px">
+            <a id="share-result-link" href="#" target="_blank" rel="noopener noreferrer" class="mono" style="color:var(--accent);flex:1;min-width:0"></a>
+            <button id="btn-copy-share" type="button" class="primary sm"><span class="ico" data-icon="copy"></span><span data-i18n="share.copy">Copy Link</span></button>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" data-close="modal-share"><span class="ico" data-icon="x"></span><span data-i18n="common.close">Close</span></button>
+          <button id="btn-share-submit" type="submit" class="primary"><span class="ico" data-icon="share"></span><span data-i18n="share.submit">Generate Gokapi Link</span></button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Bulk Floating Action Bar -->
+<div id="bulk-bar" class="bulk-bar hidden">
+  <div class="bulk-bar-info">
+    <span id="bulk-count" class="pill accent">0</span>
+    <span id="bulk-size" class="mono muted"></span>
+  </div>
+  <div class="bulk-bar-actions">
+    <button id="bulk-sync" type="button" class="sm"><span class="ico" data-icon="check-square"></span><span data-i18n="bulk.sync">Sync</span></button>
+    <button id="bulk-archive" type="button" class="sm"><span class="ico" data-icon="archive"></span><span data-i18n="bulk.archive">Archive</span></button>
+    <button id="bulk-move" type="button" class="sm"><span class="ico" data-icon="move"></span><span data-i18n="common.move">Move</span></button>
+    <button id="bulk-share" type="button" class="sm primary"><span class="ico" data-icon="share"></span><span data-i18n="bulk.share">Gokapi</span></button>
+    <button id="bulk-delete" type="button" class="sm danger"><span class="ico" data-icon="trash"></span><span data-i18n="common.delete">Delete</span></button>
+    <button id="bulk-clear" type="button" class="sm icon-btn" data-i18n-title="common.clear" title="Clear"><span class="ico" data-icon="x"></span></button>
+  </div>
+</div>
+
+<!-- Notebook Export Format Modal -->
+<div id="modal-notebook-export" class="modal-backdrop hidden">
+  <div class="modal" style="max-width:480px">
+    <div class="modal-head">
+      <h2><span class="ico" data-icon="download"></span><span data-i18n="nb.exportTitle">Export Kindle Notebook</span></h2>
+      <button type="button" class="sm icon-btn" data-close="modal-notebook-export" data-i18n-title="common.close" title="Close"><span class="ico" data-icon="x"></span></button>
+    </div>
+    <div class="modal-body">
+      <div id="nb-export-name" class="mono muted" style="font-size:.82rem"></div>
+      <p class="muted" style="margin:6px 0 2px;font-size:.84rem" data-i18n="nb.exportSub">Choose how you want to download this notebook:</p>
+      <div class="nb-export-choices">
+        <button type="button" class="nb-choice-btn" data-nb-fmt="pdf">
+          <div>
+            <strong data-i18n="nb.pdf">PDF Document (.pdf)</strong>
+            <small data-i18n="nb.pdfDesc">Vector pages with grid/lines, readable anywhere</small>
+          </div>
+          <span class="ico" data-icon="download"></span>
+        </button>
+        <button type="button" class="nb-choice-btn" data-nb-fmt="xopp">
+          <div>
+            <strong data-i18n="nb.xopp">Xournal++ (.xopp)</strong>
+            <small data-i18n="nb.xoppDesc">Editable strokes &amp; template layers for Xournal++</small>
+          </div>
+          <span class="ico" data-icon="download"></span>
+        </button>
+        <button type="button" class="nb-choice-btn" data-nb-fmt="png_zip">
+          <div>
+            <strong data-i18n="nb.pngZip">PNG Pages (.zip)</strong>
+            <small data-i18n="nb.pngZipDesc">High-resolution PNG image folder per page</small>
+          </div>
+          <span class="ico" data-icon="download"></span>
+        </button>
+      </div>
+      <label class="nb-check-row">
+        <input id="nb-export-remember" type="checkbox">
+        <span data-i18n="nb.saveDefault">Save as my default format (changeable anytime in Settings or Quaderni Kindle)</span>
+      </label>
+      <div class="modal-foot">
+        <span></span>
+        <button type="button" data-close="modal-notebook-export"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Quota Exceeded Confirm Modal -->
 <div id="modal-quota" class="modal-backdrop hidden">
   <div class="modal" style="max-width:480px">
@@ -443,8 +649,8 @@
     <div class="modal-body">
       <p id="quota-modal-text"></p>
       <div class="modal-foot">
-        <button type="button" data-close="modal-quota" data-i18n="common.cancel">Cancel</button>
-        <button id="btn-force-select" type="button" class="primary" data-i18n="quota.force">Force Select Anyway</button>
+        <button type="button" data-close="modal-quota"><span class="ico" data-icon="x"></span><span data-i18n="common.cancel">Cancel</span></button>
+        <button id="btn-force-select" type="button" class="primary"><span class="ico" data-icon="check"></span><span data-i18n="quota.force">Force Select Anyway</span></button>
       </div>
     </div>
   </div>

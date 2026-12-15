@@ -362,11 +362,21 @@ class LibrarySyncServerTest(unittest.TestCase):
         self.assertTrue((self.cache_dir / "covers").is_dir())
         self.assertTrue(any((self.cache_dir / "covers").iterdir()))
 
-        # Verify natural sort explicitly chose page2 (1x1) over page10 (2x2)
-        cache = CoverCache(self.lib_dir, self.cache_dir)
+        # Verify natural sort explicitly chose non-blank page2 over page10
         from librarysync_server.covers import _extract_comic_cover
-        raw_first = _extract_comic_cover(self.lib_dir / "Manga" / "Vol01.cbz")
-        self.assertEqual(raw_first, PNG_1X1)
+        from PIL import Image as _PILImage
+        sort_cbz = self.root / "nat_sort.cbz"
+        buf_a = io.BytesIO()
+        im_a = _PILImage.new("RGB", (16, 16), (15, 25, 90))
+        im_a.paste((240, 180, 30), (0, 0, 8, 16))
+        im_a.save(buf_a, format="PNG")
+        buf_b = io.BytesIO()
+        im_b = _PILImage.new("RGB", (16, 16), (140, 30, 30))
+        im_b.paste((230, 230, 240), (0, 0, 8, 16))
+        im_b.save(buf_b, format="PNG")
+        make_cbz(sort_cbz, {"page10.png": buf_b.getvalue(), "page2.png": buf_a.getvalue()})
+        raw_first = _extract_comic_cover(sort_cbz)
+        self.assertEqual(raw_first, buf_a.getvalue())
 
         # EPUB cover extraction
         raw_epub = _extract_epub_cover(self.lib_dir / "Dune.epub")
@@ -1059,11 +1069,14 @@ class LibrarySyncServerTest(unittest.TestCase):
         self.assertEqual(hdrs_b.get("content-encoding"), "gzip")
         self.assertTrue(json.loads(gzip.decompress(gz_b))["ok"])
 
-        # ETag + 304 on /api/ui/cover
+        # ETag + 304 on /api/ui/cover (unversioned revalidates; ?v= is immutable)
         st_c, hdrs_c, _ = self._req("GET", "/api/ui/cover?path=Dune.epub", token=self.token)
         self.assertEqual(st_c, 200)
         self.assertIn("etag", hdrs_c)
-        self.assertEqual(hdrs_c.get("cache-control"), "private, max-age=86400")
+        self.assertEqual(hdrs_c.get("cache-control"), "private, no-cache, must-revalidate")
+        st_cv, hdrs_cv, _ = self._req("GET", "/api/ui/cover?path=Dune.epub&v=1", token=self.token)
+        self.assertEqual(st_cv, 200)
+        self.assertEqual(hdrs_cv.get("cache-control"), "private, max-age=31536000, immutable")
         st_c304, _, _ = self._req(
             "GET",
             "/api/ui/cover?path=Dune.epub",
@@ -1494,6 +1507,167 @@ class LibrarySyncServerTest(unittest.TestCase):
         st_empty, _, empty_raw = self._req("GET", "/api/ui/search?q=%20%20", token=self.token)
         self.assertEqual(st_empty, 200)
         self.assertEqual(json.loads(empty_raw)["items"], [])
+
+    def test_tree_nested_upload_immutable_cover_and_i18n(self) -> None:
+        import re as _re
+
+        # Folder Sync Tree endpoint
+        st_tr, _, tr_raw = self._req("GET", "/api/ui/tree", token=self.token)
+        self.assertEqual(st_tr, 200)
+        tree = json.loads(tr_raw)
+        self.assertTrue(tree["ok"])
+        self.assertTrue(any(f["name"] == "Manga" for f in tree["folders"]))
+
+        # Nested non-existent upload target auto-creates subdirectories cleanly
+        st_up, _, up_raw = self._req(
+            "POST",
+            "/api/ui/upload",
+            token=self.token,
+            headers={
+                "X-Upload-Path": "NewSeries/Arc1",
+                "X-Upload-Filename": "Ch01.epub",
+                "X-Auto-Sync": "0",
+            },
+            body=b"epub-nested-bytes",
+        )
+        self.assertEqual(st_up, 200, up_raw)
+        self.assertEqual(json.loads(up_raw)["path"], "NewSeries/Arc1/Ch01.epub")
+        self.assertTrue((self.lib_dir / "NewSeries" / "Arc1" / "Ch01.epub").is_file())
+
+        # Versioned cover URL serves immutable Cache-Control
+        st_cov, hdrs_cov, _ = self._req("GET", "/api/ui/cover?path=Manga&v=testv4", token=self.token)
+        self.assertEqual(st_cov, 200)
+        self.assertIn("immutable", hdrs_cov.get("cache-control", ""))
+
+        # Frontend i18n parity across all 7 languages
+        fe = Path(__file__).resolve().parents[1] / "librarysync_server" / "frontend"
+        i18n_txt = (fe / "i18n.js").read_text(encoding="utf-8")
+        m_en = _re.search(r"en:\s*\{(.*?)\n\s*\},\n\s*it:", i18n_txt, _re.S)
+        self.assertIsNotNone(m_en)
+        en_keys = set(_re.findall(r'"([^"]+)":', m_en.group(1)))
+        used: set[str] = set()
+        for p in (fe / "index.html", fe / "app.js", fe / "reader.js"):
+            txt = p.read_text(encoding="utf-8")
+            used.update(_re.findall(r'data-i18n="([^"]+)"', txt))
+            used.update(_re.findall(r'data-i18n-[a-z-]+="([^"]+)"', txt))
+            used.update(_re.findall(r'\bt\(\s*"([^"]+)"', txt))
+        self.assertEqual(sorted(k for k in used if k not in en_keys), [])
+        for lang in ("it", "es", "fr", "de", "pt", "ja"):
+            lm = _re.search(rf"\b{lang}:\s*\{{(.*?)\n\s*\}}(?:,|\n\s*\}};)", i18n_txt, _re.S)
+            self.assertIsNotNone(lm, f"Missing locale block: {lang}")
+            lk = set(_re.findall(r'"([^"]+)":', lm.group(1)))
+            self.assertEqual(sorted(en_keys - lk), [], f"Missing i18n keys in {lang}")
+
+    def test_notebook_bitser_exports_and_http(self) -> None:
+        import gzip
+        import xml.etree.ElementTree as ET
+        import zipfile
+        from librarysync_server import notebooks
+
+        sample_table = {
+            "version": 1,
+            "template": "grid",
+            "page_size": {"w": 1860, "h": 2480},
+            "current_page": 1,
+            "pages": {
+                1: {
+                    "strokes": {
+                        1: {
+                            "tool": "pen",
+                            "width": 5,
+                            "color": 0x11E40AF,
+                            "n": 3,
+                            "pts": {1: 120, 2: 200, 3: 1, 4: 480, 5: 200, 6: 1, 7: 480, 8: 440, 9: 1},
+                        },
+                        2: {
+                            "tool": "text",
+                            "text": "Hello Notebook",
+                            "font_size": 36,
+                            "font_family": "mono",
+                            "text_bold": True,
+                            "text_underline": True,
+                            "color": 0,
+                            "n": 2,
+                            "pts": {1: 150, 2: 520, 3: 1, 4: 700, 5: 580, 6: 1},
+                        },
+                    }
+                },
+                2: {
+                    "template": "dots",
+                    "strokes": {
+                        1: {
+                            "tool": "highlighter",
+                            "width": 24,
+                            "color": 180,
+                            "n": 2,
+                            "pts": {1: 100, 2: 300, 3: 1, 4: 600, 5: 300, 6: 1},
+                        }
+                    },
+                },
+            },
+        }
+        raw_scribe = notebooks.encode_bitser(sample_table)
+        decoded = notebooks.decode_bitser(raw_scribe)
+        self.assertEqual(decoded["template"], "grid")
+        self.assertEqual(len(decoded["pages"]), 2)
+
+        q_dir = self.lib_dir / "Quaderni Kindle"
+        q_dir.mkdir(exist_ok=True)
+        scribe_path = q_dir / "NoteTest.scribe"
+        scribe_path.write_bytes(raw_scribe)
+
+        pdf_bytes = notebooks.export_notebook_pdf(scribe_path)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-1.4"))
+        xopp_bytes = notebooks.export_notebook_xopp(scribe_path)
+        xml_root = ET.fromstring(gzip.decompress(xopp_bytes))
+        self.assertEqual(len(xml_root.findall("page")), 2)
+        png_zip = notebooks.export_notebook_png_zip(scribe_path)
+        with zipfile.ZipFile(io.BytesIO(png_zip)) as zf:
+            self.assertEqual(zf.namelist(), ["page_001.png", "page_002.png"])
+        cov_jpeg = notebooks.render_notebook_cover_jpeg(scribe_path)
+        self.assertTrue(cov_jpeg.startswith(b"\xff\xd8\xff"))
+
+        st_br, _, br_raw = self._req("GET", "/api/ui/browse?path=Quaderni%20Kindle", token=self.token)
+        self.assertEqual(st_br, 200)
+        br = json.loads(br_raw)
+        self.assertTrue(br["items"][0]["is_notebook"])
+        self.assertTrue(br["items"][0]["previewable"])
+
+        st_pv, _, pv_raw = self._req(
+            "GET", "/api/ui/preview?info=1&path=Quaderni%20Kindle/NoteTest.scribe", token=self.token
+        )
+        self.assertEqual(st_pv, 200)
+        pv = json.loads(pv_raw)
+        self.assertEqual(pv["kind"], "pdf")
+        self.assertTrue(pv["is_notebook"])
+        self.assertEqual(pv["pages"], 2)
+        self.assertIn("/api/ui/notebook/export", pv["stream_url"])
+
+        for fmt, prefix in (("pdf", b"%PDF-1.4"), ("xopp", b"\x1f\x8b"), ("png_zip", b"PK\x03\x04")):
+            st_ex, _, ex_body = self._req(
+                "GET",
+                f"/api/ui/notebook/export?path=Quaderni%20Kindle/NoteTest.scribe&format={fmt}",
+                token=self.token,
+            )
+            self.assertEqual(st_ex, 200)
+            self.assertTrue(ex_body.startswith(prefix), f"Unexpected payload header for {fmt}")
+
+        st_nc, hdrs_nc, nc_body = self._req(
+            "GET", "/api/ui/cover?path=Quaderni%20Kindle/NoteTest.scribe", token=self.token
+        )
+        self.assertEqual(st_nc, 200)
+        self.assertEqual(hdrs_nc.get("content-type"), "image/jpeg")
+        self.assertTrue(nc_body.startswith(b"\xff\xd8\xff"))
+
+        st_set, _, set_raw = self._req(
+            "POST",
+            "/api/ui/settings",
+            token=self.token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"notebook_export_format": "xopp"}).encode("utf-8"),
+        )
+        self.assertEqual(st_set, 200)
+        self.assertEqual(json.loads(set_raw)["notebook_export_format"], "xopp")
 
 
 if __name__ == "__main__":
